@@ -331,6 +331,7 @@ def test_history_export_bounds_provider_tickers_dates_and_exact_fetch_clock(tmp_
     ("2026-07-21T15:00:00-0500", "available"),
     ("2026-07-21T20:00:00+00", "available"),
     ("2026-07-21T19:59:59,5+00", "available"),
+    ("20260721T195959,5+00", "available"),
     ("2026-07-21T15:00:00.000001-0500", "missing"),
     ("2026-07-21T20:00:00", "invalid"),
     ("not-a-clock", "invalid"),

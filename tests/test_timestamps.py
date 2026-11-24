@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -15,6 +16,7 @@ from opx_chain.timestamps import (
     format_utc_z_microseconds,
     format_utc_z_seconds,
     iso_to_datetime,
+    parse_exact_iso_instant,
     parse_iso_datetime,
     utc_now,
     utc_now_timestamp,
@@ -44,6 +46,24 @@ def test_parse_iso_datetime_does_not_replace_embedded_z():
     """Only a trailing Z should be normalized, not every Z in the string."""
     with pytest.raises(ValueError):
         parse_iso_datetime("2026-04-22TZ12:00:00Z")
+
+
+@pytest.mark.parametrize(("wire", "extended"), [
+    ("2026-07-21T150000-0500", "2026-07-21T15:00:00-05:00"),
+    ("20260721T195959,5+00", "2026-07-21T19:59:59.500000+00:00"),
+    ("2026-07-21T2000Z", "2026-07-21T20:00:00+00:00"),
+    ("20260721T20Z", "2026-07-21T20:00:00+00:00"),
+])
+def test_exact_instant_normalizes_to_the_legacy_parser_format(monkeypatch, wire, extended):
+    """A portable clock must not depend on newer fromisoformat extensions."""
+    def legacy_parser(value):
+        assert value == extended
+        return datetime.fromisoformat(value)
+
+    monkeypatch.setattr(
+        "opx_chain.timestamps.datetime", SimpleNamespace(fromisoformat=legacy_parser)
+    )
+    assert parse_exact_iso_instant(wire) == datetime.fromisoformat(extended)
 
 
 def test_datetime_to_iso_and_iso_to_datetime_preserve_none_and_timezone():

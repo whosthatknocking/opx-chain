@@ -849,7 +849,8 @@ completed dataset and its fetch provenance without altering the source catalog:
   already retained logical rows.
   Every available price or IV row must have an original, timezone-aware
   `fetched_at` at or before the component observation instant. Bundle
-  timestamps must be representable in UTC, with at most six fractional digits
+  timestamps use ISO calendar dates in basic or extended form and must be
+  representable in UTC, with at most six fractional digits
   after explicit seconds and offsets without seconds, so they can be compared
   without truncation.
   Older undated components are rejected on export and import, even when

@@ -93,15 +93,27 @@ def parse_exact_iso_instant(value: object) -> datetime:
     fraction = re.search(r"[.,]([0-9]+)\Z", local)
     if fraction is not None:
         local = local[:fraction.start()]
-        if not re.search(r"[T ](?:[0-9]{6}|[0-9]{2}(?::[0-9]{2}){2})\Z", local):
-            raise ValueError("producer timestamp fractions require explicit seconds")
         if len(fraction[1]) > 6:
             raise ValueError("producer timestamp precision cannot exceed microseconds")
-        local += "." + fraction[1].ljust(6, "0")
-    # Normalize compact offsets and short fractions for pre-3.11 parsers.
-    parsed = datetime.fromisoformat(f"{local}{zone[1] or '+00'}:{zone[2] or '00'}")
-    if parsed.utcoffset() is None:
-        raise ValueError("producer timestamp must include timezone")
+    clock = re.fullmatch(
+        r"(?P<year>[0-9]{4})(?P<dash>-?)(?P<month>[0-9]{2})(?P=dash)(?P<day>[0-9]{2})[T ]"
+        r"(?P<hour>[0-9]{2})(?:(?P<colon>:?)(?P<minute>[0-9]{2})"
+        r"(?:(?P=colon)(?P<second>[0-9]{2}))?)?",
+        local,
+    )
+    if clock is None:
+        raise ValueError("producer timestamp requires an ISO calendar clock")
+    if fraction is not None and clock["second"] is None:
+        raise ValueError("producer timestamp fractions require explicit seconds")
+    # Give older and newer fromisoformat implementations the same extended input.
+    parts = clock.groupdict(default="00")
+    normalized = (
+        f"{parts['year']}-{parts['month']}-{parts['day']}T"
+        f"{parts['hour']}:{parts['minute']}:{parts['second']}"
+    )
+    if fraction is not None:
+        normalized += "." + fraction[1].ljust(6, "0")
+    parsed = datetime.fromisoformat(f"{normalized}{zone[1] or '+00'}:{zone[2] or '00'}")
     try:
         return parsed.astimezone(timezone.utc)
     except OverflowError as exc:

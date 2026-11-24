@@ -69,6 +69,21 @@ reproduced four failures before the fix, and four more encoder cases
 reproduced the fractional hour/minute ambiguity. The final 143 focused
 tests and a legacy standard-library normalization smoke check passed.
 
+## Keep portable calendar clocks readable on Python 3.10
+
+The first normalization pass still sent compact calendar and clock
+fields to `fromisoformat`. Python 3.11 and newer accept those fields
+directly, but older supported readers require their extended form.
+Normalize the whole calendar clock to the common parser input, not the
+preserved artifact bytes. Pin the normalized wire input with regressions
+that do not depend on the running interpreter's tolerance.
+
+All four normalization cases failed before the fix. Afterward 157
+focused checks passed, including real native capture of the compact
+calendar form. A separate old standard-library smoke verified compact
+calendar dates, clock fields, offsets and fractional seconds. Full
+package verification uses the current test environment.
+
 ## Bound decoded datasets, not just the container
 
 A bundle byte limit alone does not bound the size of a compressed Parquet
