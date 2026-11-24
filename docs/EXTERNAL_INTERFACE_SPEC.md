@@ -844,6 +844,14 @@ completed dataset and its fetch provenance without altering the source catalog:
   exclude later-fetched versions regardless of market date, and return
   `missing` when no qualifying rows remain. They do not reconstruct overwritten
   versions. `encode_history_component` serializes already retained logical rows.
+  Every available price or IV row must have an original, timezone-aware
+  `fetched_at` at or before the component observation instant. Bundle
+  timestamps support at most six fractional digits and timezone offsets
+  without seconds so the verifier can compare them without truncation. Older undated
+  components are rejected on export and import, even when optional. Do not
+  substitute the bar date, source creation time, or bundle timestamp for the
+  acquisition clock. A new export without dated evidence can declare the
+  component `missing`.
 - `import_producer_bundle(content, provider=..., entitlement=...,
   dataset_id=..., expected_sha256=..., required=...)` verifies a candidate
   container in memory. It returns a read-only `ProducerBundle` with capability

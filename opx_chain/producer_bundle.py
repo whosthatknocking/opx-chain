@@ -93,7 +93,12 @@ def _text(value: Any) -> str:
 
 
 def _instant(value: Any) -> datetime:
-    parsed = datetime.fromisoformat(_text(value).replace("Z", "+00:00"))
+    timestamp = _text(value)
+    if re.search(r"[.,][0-9]{7}", timestamp):
+        raise ValueError("producer timestamp precision cannot exceed microseconds")
+    if not re.search(r"(?:Z|[+-][0-9]{2}(?::?[0-5][0-9])?)$", timestamp):
+        raise ValueError("producer timestamp requires a timezone offset without seconds")
+    parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
     if parsed.utcoffset() is None:
         raise ValueError("producer timestamp must include timezone")
     return parsed.astimezone(timezone.utc)
@@ -177,9 +182,14 @@ def _validate_history(kind: str, payload: dict[str, Any], provider: str, cutoff:
         ):
             raise ValueError("duplicate, malformed or future producer observation")
         seen.add(identity)
-        for clock in ("fetched_at", "source_created_at"):
-            if row.get(clock) is not None and _instant(row[clock]) > observed:
-                raise ValueError("producer history was collected after its cutoff")
+        acquired = row.get("fetched_at")
+        if acquired is None:
+            raise ValueError("producer history requires an acquisition timestamp (fetched_at)")
+        source_created = row.get("source_created_at")
+        if _instant(acquired) > observed or (
+            source_created is not None and _instant(source_created) > observed
+        ):
+            raise ValueError("producer history was collected after its cutoff")
         numeric = ("high", "low", "close") if kind == "price_history" else ("representative_iv",)
         if any(type(row.get(key)) not in (int, float) or row[key] < 0 for key in numeric):
             raise ValueError("invalid producer history value")

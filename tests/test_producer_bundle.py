@@ -64,27 +64,33 @@ def snapshot(retained, **changes):
     )
 
 
+def history_row(kind, cutoff):
+    """A dated price or IV row at the inclusive observation boundary."""
+    row = {"provider": SCOPE["provider"], "ticker": "SYNTH", "fetched_at": cutoff.isoformat()}
+    day = cutoff.date().isoformat()
+    if kind == "price_history":
+        return row | {
+            "date": day, "open": 100, "high": 102, "low": 98, "close": 101, "volume": 1000,
+        }
+    return row | {
+        "observation_date": day,
+        "option_type": "ALL",
+        "delta_bucket": "ALL",
+        "dte_bucket": "ALL",
+        "representative_iv": 0.4,
+        "observation_count": 12,
+    }
+
+
 def test_round_trip_retains_original_bytes_and_provenance_without_source_directory(retained):
     """Offline readers can recover verified artifacts after the source is removed."""
     backend, root, dataset, cutoff = retained
     before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
-    day = cutoff.date().isoformat()
     history = encode_history_component(
         "price_history",
         provider=SCOPE["provider"],
         observed_at=cutoff,
-        records=[
-            {
-                "provider": SCOPE["provider"],
-                "ticker": "SYNTH",
-                "date": day,
-                "open": 100,
-                "high": 102,
-                "low": 98,
-                "close": 101,
-                "volume": 1000,
-            }
-        ],
+        records=[history_row("price_history", cutoff)],
     )
     content = snapshot(retained, price_history=history)
     assert snapshot(retained, price_history=history) == content
@@ -132,6 +138,65 @@ def change_manifest(content, change):
     change(manifest)
     raw = json.dumps(manifest).encode()
     return PREFIX + len(raw).to_bytes(4, "big") + raw + content[offset + 4 + size :]
+
+
+@pytest.mark.parametrize("kind", ["price_history", "iv_history"])
+@pytest.mark.parametrize(
+    "clock",
+    [
+        "omitted", None, "", "2026-07-20T00:00:00", "2026-07-20T00:00:00.0000001Z",
+        "2026-07-20T00:00:00-00:00:00.500000", "future",
+    ],
+)
+def test_history_requires_acquisition_clock(kind, clock):
+    """Both history types must prove a representable acquisition instant."""
+    observed = datetime(2026, 7, 20, tzinfo=timezone.utc)
+    row = history_row(kind, observed)
+    if clock == "omitted":
+        del row["fetched_at"]
+    elif clock == "future":
+        row["fetched_at"] = (observed + timedelta(microseconds=1)).isoformat()
+    else:
+        row["fetched_at"] = clock
+    with pytest.raises(ValueError):
+        encode_history_component(
+            kind, provider=SCOPE["provider"], observed_at=observed, records=[row]
+        )
+
+
+@pytest.mark.parametrize("kind", ["price_history", "iv_history"])
+def test_legacy_undated_component_has_no_bundle_replay_authority(retained, kind):
+    """Correct digests do not make undated available history replayable."""
+    _, _, dataset, cutoff = retained
+    history = encode_history_component(
+        kind, provider=SCOPE["provider"], observed_at=cutoff, records=[history_row(kind, cutoff)]
+    )
+    content = snapshot(retained, **{kind: history})
+    selection = {**SCOPE, "dataset_id": dataset.dataset_id, "required": frozenset({kind})}
+    verified = import_producer_bundle(
+        content, expected_sha256=sha256(content).hexdigest(), **selection
+    )
+    assert verified.components[kind] == history
+
+    payload = json.loads(history)
+    del payload["records"][0]["fetched_at"]
+    undated = json.dumps(payload).encode()
+    with pytest.raises(ValueError, match="acquisition timestamp"):
+        snapshot(retained, **{kind: undated})
+
+    def update_member(manifest):
+        member = manifest["members"][-1]
+        assert member["name"] == kind
+        member.update(size=len(undated), sha256=sha256(undated).hexdigest())
+
+    legacy = change_manifest(content[: -len(history)] + undated, update_member)
+    for required in (frozenset({kind}), frozenset()):
+        with pytest.raises(ValueError, match="acquisition timestamp"):
+            import_producer_bundle(
+                legacy,
+                expected_sha256=sha256(legacy).hexdigest(),
+                **(selection | {"required": required}),
+            )
 
 
 @pytest.mark.parametrize(
@@ -187,16 +252,7 @@ def test_scope_corruption_and_absence_are_not_fallback_permissions(retained):
 def test_history_validation_rejects_bad_rows(change):
     """Invalid history rows are rejected before export."""
     observed = datetime(2026, 7, 20, tzinfo=timezone.utc)
-    row = {
-        "provider": SCOPE["provider"],
-        "ticker": "SYNTH",
-        "date": "2026-07-20",
-        "open": 100,
-        "high": 102,
-        "low": 98,
-        "close": 101,
-        "volume": 1000,
-    }
+    row = history_row("price_history", observed)
     with pytest.raises(ValueError):
         encode_history_component(
             "price_history",
