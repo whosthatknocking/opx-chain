@@ -23,6 +23,25 @@ ledger. Export only current rows whose acquisition timestamps were already
 known at the cutoff; a newer replacement cannot recreate the older row.
 Keep source timestamps and test an old-dated, later-fetched replacement.
 
+## Require an original, representable acquisition clock
+
+The native history cutoff does not protect directly supplied logical
+records. On the original portable-bundle release, omitting `fetched_at`
+could make a later-acquired row verify as available at an earlier cutoff.
+Require the clock for every available price and IV row, including optional
+components, and preserve explicit absence without reconstructing provenance.
+
+Revalidation of `a1696a6` also found that a valid-looking local clock such
+as `0001-01-01T00:00:00+01:00` overflows when converted to UTC. The
+public history encoder raised `OverflowError` instead of rejecting it
+as an invalid bundle timestamp. Cover both UTC range boundaries without
+changing the comparison for representable instants.
+
+The verifier now rejects out-of-range UTC conversions with `ValueError`.
+Eight cases failed before the change. Afterward 133 focused and 1,807
+full Chain tests passed, along with 16 disposable Strategy replay and
+offline web checks against the exact candidate package.
+
 ## Bound decoded datasets, not just the container
 
 A bundle byte limit alone does not bound the size of a compressed Parquet

@@ -101,7 +101,10 @@ def _instant(value: Any) -> datetime:
     parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
     if parsed.utcoffset() is None:
         raise ValueError("producer timestamp must include timezone")
-    return parsed.astimezone(timezone.utc)
+    try:
+        return parsed.astimezone(timezone.utc)
+    except OverflowError as exc:
+        raise ValueError("producer timestamp is outside the supported UTC range") from exc
 
 
 def _positive(value: Any) -> bool:

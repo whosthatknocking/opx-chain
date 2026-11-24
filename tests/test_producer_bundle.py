@@ -146,6 +146,7 @@ def change_manifest(content, change):
     [
         "omitted", None, "", "2026-07-20T00:00:00", "2026-07-20T00:00:00.0000001Z",
         "2026-07-20T00:00:00-00:00:00.500000", "future",
+        "0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00",
     ],
 )
 def test_history_requires_acquisition_clock(kind, clock):
@@ -165,8 +166,9 @@ def test_history_requires_acquisition_clock(kind, clock):
 
 
 @pytest.mark.parametrize("kind", ["price_history", "iv_history"])
-def test_legacy_undated_component_has_no_bundle_replay_authority(retained, kind):
-    """Correct digests do not make undated available history replayable."""
+@pytest.mark.parametrize("clock", [None, "0001-01-01T00:00:00+01:00"])
+def test_invalid_history_clock_has_no_bundle_replay_authority(retained, kind, clock):
+    """Correct digests do not make unproved acquisition clocks replayable."""
     _, _, dataset, cutoff = retained
     history = encode_history_component(
         kind, provider=SCOPE["provider"], observed_at=cutoff, records=[history_row(kind, cutoff)]
@@ -179,22 +181,27 @@ def test_legacy_undated_component_has_no_bundle_replay_authority(retained, kind)
     assert verified.components[kind] == history
 
     payload = json.loads(history)
-    del payload["records"][0]["fetched_at"]
-    undated = json.dumps(payload).encode()
-    with pytest.raises(ValueError, match="acquisition timestamp"):
-        snapshot(retained, **{kind: undated})
+    if clock is None:
+        del payload["records"][0]["fetched_at"]
+        message = "acquisition timestamp"
+    else:
+        payload["records"][0]["fetched_at"] = clock
+        message = "outside the supported UTC range"
+    invalid = json.dumps(payload).encode()
+    with pytest.raises(ValueError, match=message):
+        snapshot(retained, **{kind: invalid})
 
     def update_member(manifest):
         member = manifest["members"][-1]
         assert member["name"] == kind
-        member.update(size=len(undated), sha256=sha256(undated).hexdigest())
+        member.update(size=len(invalid), sha256=sha256(invalid).hexdigest())
 
-    legacy = change_manifest(content[: -len(history)] + undated, update_member)
+    rejected = change_manifest(content[: -len(history)] + invalid, update_member)
     for required in (frozenset({kind}), frozenset()):
-        with pytest.raises(ValueError, match="acquisition timestamp"):
+        with pytest.raises(ValueError, match=message):
             import_producer_bundle(
-                legacy,
-                expected_sha256=sha256(legacy).hexdigest(),
+                rejected,
+                expected_sha256=sha256(rejected).hexdigest(),
                 **(selection | {"required": required}),
             )
 
