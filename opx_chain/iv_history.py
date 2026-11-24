@@ -462,7 +462,8 @@ class IVHistoryStore:
                 "representative_iv,observation_count,dataset_id,run_id,"
                 "source_created_at,fetched_at "
                 "FROM iv_observations WHERE provider=? AND ticker IN (" + placeholders + ") "
-                "AND observation_date BETWEEN ? AND ? AND julianday(fetched_at)<=julianday(?) "
+                "AND observation_date BETWEEN ? AND ? "
+                "AND (julianday(fetched_at)<=julianday(?) OR julianday(fetched_at) IS NULL) "
                 "ORDER BY ticker,observation_date,option_type,dte_bucket,delta_bucket LIMIT ?",
                 (*window.arguments(), MAX_SNAPSHOT_ROWS + 1),
             ).fetchall()

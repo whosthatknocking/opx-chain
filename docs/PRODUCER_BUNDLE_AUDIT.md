@@ -42,6 +42,33 @@ Eight cases failed before the change. Afterward 133 focused and 1,807
 full Chain tests passed, along with 16 disposable Strategy replay and
 offline web checks against the exact candidate package.
 
+## Native IV capture must not drop valid compact offsets
+
+The IV store preserves acquisition text from durable rows. Its SQLite
+prefilter returns null for accepted compact offsets such as `-0500` and
+`+00`, so the exact Python comparison never sees those rows. A naive
+clock that reaches Python raises `TypeError`. A native store probe with
+an exact UTC cutoff reproduced both failures while direct encoding
+accepted the dated compact-offset rows.
+
+Keep the SQL candidate read bounded, defer clocks SQLite cannot parse
+to the exact verifier, and reuse the producer's read-side clock rule.
+Keep original text and do not relabel invalid evidence as missing.
+
+The pre-3.11 standard-library parser also rejects compact offsets and
+short fractional seconds unless normalized before parsing. Newer
+parsers can silently reinterpret a fractional minute or hour as a
+fractional second. Normalize only the comparison input, and reject
+fractions that do not follow explicit seconds.
+
+The exact clock parser now governs both bundle validation and native
+retained history selection. Compact offsets and fractional seconds
+survive unchanged in the artifact; valid future acquisitions remain
+unavailable and malformed clocks fail explicitly. The native regression
+reproduced four failures before the fix, and four more encoder cases
+reproduced the fractional hour/minute ambiguity. The final 143 focused
+tests and a legacy standard-library normalization smoke check passed.
+
 ## Bound decoded datasets, not just the container
 
 A bundle byte limit alone does not bound the size of a compressed Parquet

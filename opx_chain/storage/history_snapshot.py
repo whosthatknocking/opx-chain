@@ -5,6 +5,7 @@ from datetime import date, datetime, timezone
 import re
 
 from opx_chain.tickers import is_valid_ticker
+from opx_chain.timestamps import parse_exact_iso_instant
 
 MAX_SNAPSHOT_ROWS = 50_000
 
@@ -56,11 +57,11 @@ class HistorySnapshotWindow:
         )
 
     def retain(self, rows: list) -> list[dict]:
-        """Finish exact cutoff filtering; SQLite comparisons have millisecond resolution."""
+        """Validate candidate clocks and finish cutoff filtering at full precision."""
         if len(rows) > MAX_SNAPSHOT_ROWS:
             raise ValueError("retained history exceeds its row budget")
         return [
             dict(row)
             for row in rows
-            if datetime.fromisoformat(row["fetched_at"].replace("Z", "+00:00")) <= self.observed_at
+            if parse_exact_iso_instant(row["fetched_at"]) <= self.observed_at
         ]

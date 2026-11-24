@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import re
 from typing import Any
 
 import pandas as pd
@@ -79,3 +80,29 @@ def parse_iso_datetime(value: str) -> datetime:
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
+
+
+def parse_exact_iso_instant(value: object) -> datetime:
+    """Require an aware ISO instant that can be represented exactly in UTC."""
+    if not isinstance(value, str):
+        raise ValueError("invalid producer timestamp")
+    zone = re.search(r"(?:Z|([+-][0-9]{2})(?::?([0-5][0-9]))?)\Z", value)
+    if zone is None:
+        raise ValueError("producer timestamp requires a timezone offset without seconds")
+    local = value[:zone.start()]
+    fraction = re.search(r"[.,]([0-9]+)\Z", local)
+    if fraction is not None:
+        local = local[:fraction.start()]
+        if not re.search(r"[T ](?:[0-9]{6}|[0-9]{2}(?::[0-9]{2}){2})\Z", local):
+            raise ValueError("producer timestamp fractions require explicit seconds")
+        if len(fraction[1]) > 6:
+            raise ValueError("producer timestamp precision cannot exceed microseconds")
+        local += "." + fraction[1].ljust(6, "0")
+    # Normalize compact offsets and short fractions for pre-3.11 parsers.
+    parsed = datetime.fromisoformat(f"{local}{zone[1] or '+00'}:{zone[2] or '00'}")
+    if parsed.utcoffset() is None:
+        raise ValueError("producer timestamp must include timezone")
+    try:
+        return parsed.astimezone(timezone.utc)
+    except OverflowError as exc:
+        raise ValueError("producer timestamp is outside the supported UTC range") from exc

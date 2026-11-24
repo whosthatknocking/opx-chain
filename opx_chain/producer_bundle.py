@@ -38,6 +38,7 @@ from opx_chain.storage.validation import (
     validate_dataset_list_filters,
     validate_run_id,
 )
+from opx_chain.timestamps import parse_exact_iso_instant
 from opx_chain.version import __version__
 
 # Exact types keep booleans and mutable byte buffers out of the wire format.
@@ -93,18 +94,7 @@ def _text(value: Any) -> str:
 
 
 def _instant(value: Any) -> datetime:
-    timestamp = _text(value)
-    if re.search(r"[.,][0-9]{7}", timestamp):
-        raise ValueError("producer timestamp precision cannot exceed microseconds")
-    if not re.search(r"(?:Z|[+-][0-9]{2}(?::?[0-5][0-9])?)$", timestamp):
-        raise ValueError("producer timestamp requires a timezone offset without seconds")
-    parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-    if parsed.utcoffset() is None:
-        raise ValueError("producer timestamp must include timezone")
-    try:
-        return parsed.astimezone(timezone.utc)
-    except OverflowError as exc:
-        raise ValueError("producer timestamp is outside the supported UTC range") from exc
+    return parse_exact_iso_instant(_text(value))
 
 
 def _positive(value: Any) -> bool:

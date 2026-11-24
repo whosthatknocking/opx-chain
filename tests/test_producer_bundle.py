@@ -147,6 +147,7 @@ def change_manifest(content, change):
         "omitted", None, "", "2026-07-20T00:00:00", "2026-07-20T00:00:00.0000001Z",
         "2026-07-20T00:00:00-00:00:00.500000", "future",
         "0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00",
+        "2026-07-19T23:59.5Z", "2026-07-19T23.5Z",
     ],
 )
 def test_history_requires_acquisition_clock(kind, clock):
@@ -324,6 +325,38 @@ def test_history_export_bounds_provider_tickers_dates_and_exact_fetch_clock(tmp_
     finally:
         iv.close()
         prices.close()
+
+
+@pytest.mark.parametrize(("clock", "state"), [
+    ("2026-07-21T15:00:00-0500", "available"),
+    ("2026-07-21T20:00:00+00", "available"),
+    ("2026-07-21T19:59:59,5+00", "available"),
+    ("2026-07-21T15:00:00.000001-0500", "missing"),
+    ("2026-07-21T20:00:00", "invalid"),
+    ("not-a-clock", "invalid"),
+])
+def test_native_iv_capture_uses_the_exact_producer_clock(tmp_path, clock, state):
+    """Do not let SQLite's narrower parser decide the status of a retained row."""
+    observed = datetime(2026, 7, 21, 20, tzinfo=timezone.utc)
+    window = HistorySnapshotWindow(
+        "marketdata", ("SYNTH",), observed.date(), observed.date(), observed
+    )
+    store = IVHistoryStore(tmp_path / "volatility.db")
+    try:
+        row = history_row("iv_history", observed) | {"fetched_at": clock}
+        store.upsert_observations(pd.DataFrame([row]))
+        if state == "invalid":
+            with pytest.raises(ValueError, match="timezone offset"):
+                capture_history_component("iv_history", store, window)
+        else:
+            captured = capture_history_component("iv_history", store, window)
+            if state == "missing":
+                assert captured == "missing"
+            else:
+                assert isinstance(captured, bytes)
+                assert json.loads(captured)["records"][0]["fetched_at"] == clock
+    finally:
+        store.close()
 
 
 def test_parquet_inventory_is_checked_before_decode(tmp_path, monkeypatch):

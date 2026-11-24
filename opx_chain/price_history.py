@@ -341,7 +341,8 @@ class PriceHistoryStore:
             rows = self._connection_for_use().execute(
                 "SELECT provider,ticker,trading_date AS date,open,high,low,close,volume,fetched_at "
                 "FROM daily_price_bars WHERE provider=? AND ticker IN (" + placeholders + ") "
-                "AND trading_date BETWEEN ? AND ? AND julianday(fetched_at)<=julianday(?) "
+                "AND trading_date BETWEEN ? AND ? "
+                "AND (julianday(fetched_at)<=julianday(?) OR julianday(fetched_at) IS NULL) "
                 "ORDER BY ticker,trading_date LIMIT ?", (*window.arguments(), MAX_SNAPSHOT_ROWS + 1)
             ).fetchall()
         return window.retain(rows)
