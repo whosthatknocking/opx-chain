@@ -1684,6 +1684,39 @@ assumes a responsive local filesystem and OS process creation/termination;
 it cannot preempt an uninterruptible kernel/filesystem operation. No network
 source is called by package import, viewer requests, or cache reuse.
 
+## Retained macro publication fixtures
+
+`opx_chain.macro_sources` exposes version 1 of a fixture-only normalization
+contract. Use the effect-free `macro_source_capability(source_id)` to check for
+`normalized_evidence_supported` and the source adapter revision. Supported
+IDs are `treasury_par_yields`, `fed_target_range`, `fed_fomc_schedule`, and
+`bls_release_schedule`. Capability does not imply live data availability.
+
+`read_macro_source_snapshot(source_id, *, fetch_mode, acquisition_started_at,
+deadline, fetch_allowed, evidence=None)` normalizes explicit `FixtureEvidence`
+without accessing the network, publication/cache files, provider settings, or credentials.
+Even `fetch_latest` with `fetch_allowed=True` cannot fetch; valid injected
+records are retained fallback and carry `NOT_PERMITTED`. Without explicitly
+supplied evidence, known sources return `LIVE_ACQUISITION_UNSUPPORTED` and
+empty records. No production cache, refresh lease, or active provider exists.
+
+Each `FixtureRevision` supplies UTF-8 publication bytes and timezone-aware
+first/verified receipts. Supply at most four revisions of 2 MiB each. Retained
+receipts must be ordered and verified by the acquisition cutoff. Treasury
+calendar coverage is optional and has its own revision and receipt pair; an
+undated or late calendar is not used. Parsing is bounded by the earlier of the
+caller monotonic deadline or three seconds per source, and each normalized
+snapshot retains at most 16 records and 15 KiB.
+
+The JSON-compatible result carries the source ID, official URL, adapter
+revision, content digest, retained receipt times, typed health and normalized
+records. Yield and target-range values are percentages; scheduled releases
+keep their date or timezone-aware instant, certainty, identity, status, and
+retained revision receipts as available. Missing source timestamps are not
+invented. Cancellations and conflicts remain evidence, not upcoming releases.
+Downstream callers own freshness, calculations, presentation and trading
+policy. The option-chain export schema is unchanged.
+
 ## Provider-credit observations
 
 `opx_chain.provider_usage` (0.8.1) exposes network-free
