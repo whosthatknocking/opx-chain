@@ -830,7 +830,7 @@ def reconcile_price_history(  # pylint: disable=too-many-locals
             provider=provider_name,
             ticker=ticker,
             history=raw_history,
-            fetched_at=now,
+            fetched_at=utc_now(),
         )
         history = store.load_recent_bars(
             provider=provider_name,

@@ -16,6 +16,7 @@ from opx_chain.price_history import (
     check_price_history_integrity,
     reconcile_price_history,
 )
+from opx_chain.storage.history_snapshot import HistorySnapshotWindow
 
 
 def _history(end: str = "2026-03-20", periods: int = 20) -> pd.DataFrame:
@@ -263,6 +264,46 @@ def test_reconcile_price_history_backfills_new_ticker(tmp_path):
     assert len(result.history) == 30
     assert provider.lookback_calls == [30]
     assert store.stats(provider="stub", ticker="AAA").row_count == 30
+
+
+def test_reconcile_price_history_snapshot_waits_for_acquisition(tmp_path, monkeypatch):
+    """A native bar is visible at provider return, not at request start."""
+    day = date(2026, 3, 20)
+    started = datetime(2026, 3, 20, 20, tzinfo=timezone.utc)
+    acquired = started + timedelta(seconds=2, microseconds=53)
+    now = started
+    provider = HistoryProvider()
+    config = make_runtime_config(
+        today=day, price_context_lookback_days=30, provider_price_context_ttl=86400
+    )
+
+    def load(_ticker, *, lookback_days):
+        nonlocal now
+        assert lookback_days == 30
+        now = acquired
+        return _history(periods=1)
+
+    monkeypatch.setattr(price_history_mod, "utc_now", lambda: now)
+    monkeypatch.setattr(provider, "load_price_history", load)
+    store = PriceHistoryStore(tmp_path / "prices.db")
+    try:
+        result = reconcile_price_history(
+            ticker="AAA", provider=provider, config=config, store=store
+        )
+        assert result.fetched and result.stored_rows == 1
+        before = HistorySnapshotWindow(
+            "stub", ("AAA",), day, day, acquired - timedelta(microseconds=1)
+        )
+        at = HistorySnapshotWindow("stub", ("AAA",), day, day, acquired)
+        assert store.snapshot_bundle_rows(before) == []
+        rows = store.snapshot_bundle_rows(at)
+        assert [(row["date"], row["fetched_at"]) for row in rows] == [
+            (day.isoformat(), acquired.isoformat())
+        ]
+        sync = store.get_sync(provider="stub", ticker="AAA", lookback_days=30)
+        assert sync is not None and sync.checked_at == started
+    finally:
+        store.close()
 
 
 def test_reconcile_price_history_uses_store_when_coverage_is_current(tmp_path):

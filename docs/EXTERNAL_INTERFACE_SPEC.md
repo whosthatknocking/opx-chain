@@ -848,7 +848,9 @@ completed dataset and its fetch provenance without altering the source catalog:
   rather than being reported as missing. `encode_history_component` serializes
   already retained logical rows.
   Every available price or IV row must have an original, timezone-aware
-  `fetched_at` at or before the component observation instant. Bundle
+  `fetched_at` at or before the component observation instant. Native daily
+  price reconciliation stamps newly stored bars after the provider returns,
+  independently of the sync check time used for freshness and retries. Bundle
   timestamps use ISO calendar dates in basic or extended form and must be
   representable in UTC, with at most six fractional digits
   after explicit seconds and offsets without seconds, so they can be compared
