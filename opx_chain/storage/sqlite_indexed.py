@@ -22,6 +22,7 @@ from opx_chain.integrity import (
     evaluate_option_chain_dataset_facts_status,
     evaluate_option_chain_integrity_status,
 )
+from opx_chain.publication_timing import publication_phase
 from opx_chain.timestamps import datetime_to_iso, iso_to_datetime, utc_now
 from opx_chain.storage.models import (
     ArtifactRecord,
@@ -634,31 +635,32 @@ class SqliteIndexedBackend:
         dataset_id = str(uuid.uuid4())
         prepared = prepare_option_chain_dataset(dataset, dataset_id=dataset_id)
         artifact_path = (output_dir / f"{dataset_id}.{dataset.format}").resolve()
-        atomic_write_bytes(artifact_path, prepared.content)
-        now = utc_now()
-        record = DatasetRecord(
-            dataset_id=dataset_id,
-            run_id=run_id,
-            created_at=now,
-            provider=dataset.provider,
-            script_version=dataset.script_version,
-            schema_version=dataset.schema_version,
-            row_count=len(prepared.frame),
-            format=dataset.format,
-            location=str(artifact_path),
-            content_hash=prepared.content_hash,
-        )
-        record = record_with_validated_metadata(
-            record,
-            summary=prepared.integrity,
-            facts=prepared.dataset_facts,
-            row_scope=dataset.row_scope,
-        )
-        integrity_fields = record_integrity_to_dict(record)
-        try:
-            with self._open_connection() as conn:
-                conn.execute(
-                    """INSERT INTO datasets
+        with publication_phase("storage_publication"):
+            atomic_write_bytes(artifact_path, prepared.content)
+            now = utc_now()
+            record = DatasetRecord(
+                dataset_id=dataset_id,
+                run_id=run_id,
+                created_at=now,
+                provider=dataset.provider,
+                script_version=dataset.script_version,
+                schema_version=dataset.schema_version,
+                row_count=len(prepared.frame),
+                format=dataset.format,
+                location=str(artifact_path),
+                content_hash=prepared.content_hash,
+            )
+            record = record_with_validated_metadata(
+                record,
+                summary=prepared.integrity,
+                facts=prepared.dataset_facts,
+                row_scope=dataset.row_scope,
+            )
+            integrity_fields = record_integrity_to_dict(record)
+            try:
+                with self._open_connection() as conn:
+                    conn.execute(
+                        """INSERT INTO datasets
                        (dataset_id, run_id, created_at, created_at_sort_key, provider,
                         script_version, schema_version, row_count, format, location, content_hash,
                         integrity_status, integrity_schema_version,
@@ -667,48 +669,48 @@ class SqliteIndexedBackend:
                         dataset_facts_status, dataset_facts,
                         row_scope_status, row_scope)
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        dataset_id,
-                        run_id,
-                        datetime_to_iso(now),
-                        _datetime_to_sort_key(now),
-                        dataset.provider,
-                        dataset.script_version,
-                        dataset.schema_version,
-                        len(prepared.frame),
-                        dataset.format,
-                        str(artifact_path),
-                        prepared.content_hash,
-                        integrity_fields["integrity_status"],
-                        integrity_fields["integrity_schema_version"],
-                        integrity_fields["integrity_validator_version"],
-                        integrity_fields["integrity_checked_at"],
-                        integrity_fields["integrity_content_hash"],
-                        json.dumps(integrity_fields["integrity_summary"], sort_keys=True),
-                        integrity_fields["dataset_facts_status"],
-                        json.dumps(integrity_fields["dataset_facts"], sort_keys=True),
-                        integrity_fields["row_scope_status"],
-                        json.dumps(integrity_fields["row_scope"], sort_keys=True),
-                    ),
-                )
-                conn.execute(
-                    "UPDATE runs SET dataset_id = ? WHERE run_id = ?",
-                    (dataset_id, run_id),
-                )
-                run_status = conn.execute(
-                    "SELECT status FROM runs WHERE run_id = ?",
-                    (run_id,),
-                ).fetchone()["status"]
-                pending_deletes = (
-                    self._prune_datasets(conn)
-                    if run_status == "complete"
-                    else []
-                )
-                conn.commit()
-        except Exception:
-            _unlink_orphaned_file(artifact_path)
-            raise
-        self._delete_deferred_paths(pending_deletes)
+                        (
+                            dataset_id,
+                            run_id,
+                            datetime_to_iso(now),
+                            _datetime_to_sort_key(now),
+                            dataset.provider,
+                            dataset.script_version,
+                            dataset.schema_version,
+                            len(prepared.frame),
+                            dataset.format,
+                            str(artifact_path),
+                            prepared.content_hash,
+                            integrity_fields["integrity_status"],
+                            integrity_fields["integrity_schema_version"],
+                            integrity_fields["integrity_validator_version"],
+                            integrity_fields["integrity_checked_at"],
+                            integrity_fields["integrity_content_hash"],
+                            json.dumps(integrity_fields["integrity_summary"], sort_keys=True),
+                            integrity_fields["dataset_facts_status"],
+                            json.dumps(integrity_fields["dataset_facts"], sort_keys=True),
+                            integrity_fields["row_scope_status"],
+                            json.dumps(integrity_fields["row_scope"], sort_keys=True),
+                        ),
+                    )
+                    conn.execute(
+                        "UPDATE runs SET dataset_id = ? WHERE run_id = ?",
+                        (dataset_id, run_id),
+                    )
+                    run_status = conn.execute(
+                        "SELECT status FROM runs WHERE run_id = ?",
+                        (run_id,),
+                    ).fetchone()["status"]
+                    pending_deletes = (
+                        self._prune_datasets(conn)
+                        if run_status == "complete"
+                        else []
+                    )
+                    conn.commit()
+            except Exception:
+                _unlink_orphaned_file(artifact_path)
+                raise
+            self._delete_deferred_paths(pending_deletes)
         return record
 
     def write_artifact(self, run_id: str, artifact: ArtifactWrite) -> ArtifactRecord:

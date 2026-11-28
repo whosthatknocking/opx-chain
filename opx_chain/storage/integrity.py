@@ -41,6 +41,7 @@ from opx_chain.integrity import (
     evaluate_option_chain_integrity_status,
     evaluate_option_chain_row_scope_status,
 )
+from opx_chain.publication_timing import publication_phase
 from opx_chain.storage._disk import content_hash_for_bytes
 from opx_chain.storage.models import (
     DatasetRecord,
@@ -151,9 +152,13 @@ def prepare_option_chain_dataset(
     )
     serializer = get_serializer(dataset.format)
     try:
-        content = serializer.serialize_bytes(dataset.data)
-        content_hash = content_hash_for_bytes(content)
-        frame = serializer.deserialize_bytes(content)
+        with publication_phase("storage_serialization") as counts:
+            content = serializer.serialize_bytes(dataset.data)
+            content_hash = content_hash_for_bytes(content)
+            if counts is not None:
+                counts["byte_count"] = len(content)
+        with publication_phase("storage_readback_validation"):
+            frame = serializer.deserialize_bytes(content)
     except Exception as exc:  # pylint: disable=broad-exception-caught
         raise _serialization_error(
             code=OptionChainIntegrityCode.SERIALIZATION_INTEGRITY_FAILED,
@@ -167,19 +172,22 @@ def prepare_option_chain_dataset(
             checked_at=checked_at,
         ) from exc
     try:
-        summary = validate_option_chain_frame(
-            frame,
-            boundary=OptionChainIntegrityBoundary.SERIALIZED_ARTIFACT,
-            checked_at=checked_at,
-            dataset_id=dataset_id,
-            content_hash=content_hash,
-            provider=dataset.provider,
-        )
-        if len(frame) != len(dataset.data):
-            raise ValueError(f"row count {len(dataset.data)} became {len(frame)}")
-        if _canonical_identities(frame) != _canonical_identities(dataset.data):
-            raise ValueError("canonical contract identity or row order changed")
-        _assert_canonical_values_preserved(dataset.data, frame)
+        with publication_phase("storage_readback_validation") as counts:
+            summary = validate_option_chain_frame(
+                frame,
+                boundary=OptionChainIntegrityBoundary.SERIALIZED_ARTIFACT,
+                checked_at=checked_at,
+                dataset_id=dataset_id,
+                content_hash=content_hash,
+                provider=dataset.provider,
+            )
+            if len(frame) != len(dataset.data):
+                raise ValueError(f"row count {len(dataset.data)} became {len(frame)}")
+            if _canonical_identities(frame) != _canonical_identities(dataset.data):
+                raise ValueError("canonical contract identity or row order changed")
+            _assert_canonical_values_preserved(dataset.data, frame)
+            if counts is not None:
+                counts["row_count"] = len(frame)
     except OptionChainDataIntegrityError:
         raise
     except Exception as exc:  # pylint: disable=broad-exception-caught

@@ -51,6 +51,7 @@ from opx_chain.positions import (
     resolve_positions_path,
 )
 from opx_chain.providers import get_data_provider
+from opx_chain.publication_timing import publication_phase, publication_tail
 from opx_chain.runlog import create_run_logger, get_logger, log_run_started
 from opx_chain.storage.atomic import atomic_file_write, atomic_write_bytes
 from opx_chain.storage.factory import get_data_dir, get_storage_backend
@@ -553,21 +554,22 @@ def _ingest_iv_history_for_dataset(dataset_record, frame, config, storage, logge
         return None
     tickers = _dataset_tickers(frame)
     try:
-        result = run_iv_history_backfill(
-            providers=(dataset_record.provider,),
-            tickers=tickers or None,
-            dataset_ids=(dataset_record.dataset_id,),
-            config=config,
-            storage=storage,
-        )
-        summary = _format_iv_history_ingest_summary(result)
-        if logger:
-            logger.info(
-                "iv_history_ingest dataset_id=%s %s",
-                dataset_record.dataset_id,
-                summary,
+        with publication_phase("iv_history_ingestion"):
+            result = run_iv_history_backfill(
+                providers=(dataset_record.provider,),
+                tickers=tickers or None,
+                dataset_ids=(dataset_record.dataset_id,),
+                config=config,
+                storage=storage,
             )
-        return summary
+            summary = _format_iv_history_ingest_summary(result)
+            if logger:
+                logger.info(
+                    "iv_history_ingest dataset_id=%s %s",
+                    dataset_record.dataset_id,
+                    summary,
+                )
+            return summary
     except Exception as exc:  # pylint: disable=broad-exception-caught
         error_summary = compact_exception_summary(exc)
         if logger:
@@ -869,157 +871,174 @@ def _do_fetch_with_lock_held(  # pylint: disable=too-many-arguments,too-many-bra
             raise RuntimeError("No data fetched.")
 
         combined = pd.concat(ticker_frames, ignore_index=True)
-        if config.enable_validation:
-            validation_findings.extend(validate_export_frame(combined))
-            emit_validation_report(validation_findings, logger=logger)
+        with publication_tail(run_id):
+            if config.enable_validation:
+                with publication_phase("combined_validation"):
+                    validation_findings.extend(validate_export_frame(combined))
+                    emit_validation_report(validation_findings, logger=logger)
+                    if storage is not None and run_id is not None:
+                        _record_validation_findings(storage, run_id, validation_findings)
+            row_count = len(combined)
+
+            runs_dir = _runs_dir(config)
+            write_csv = storage is None or config.storage_also_write_csv
+            csv_written = False
+            timestamp = format_utc_compact(datetime.now(tz=timezone.utc))
             if storage is not None and run_id is not None:
-                _record_validation_findings(storage, run_id, validation_findings)
-        row_count = len(combined)
-
-        runs_dir = _runs_dir(config)
-        write_csv = storage is None or config.storage_also_write_csv
-        csv_written = False
-        timestamp = format_utc_compact(datetime.now(tz=timezone.utc))
-        if storage is not None and run_id is not None:
-            csv_output_dir = runs_dir / run_id / "output"
-        else:
-            csv_output_dir = runs_dir
-        output_path = csv_output_dir / f"options_engine_output_{timestamp}.csv"
-        latest_path = runs_dir / "options_engine_output_latest.csv"
-        export_df = prepare_export_frame([combined])
-        positions_content_hash = (hashlib.sha256(positions_content).hexdigest()
-                                  if positions_content is not None else None)
-        file_size_bytes = 0
-        if storage is None:
-            file_size_bytes = _write_validated_csv_artifacts(
-                export_df,
-                provider=config.data_provider,
-                output_path=output_path,
-                latest_path=latest_path,
-                publication_id=f"csv-only-{timestamp}",
-                source_frame=combined,
-                positions_content_hash=positions_content_hash,
-                positions_content=positions_content,
-            )
-            csv_written = True
-
-        if storage is not None and run_id is not None:
-            resolved_expiration_weeks = config.max_expiration_weeks
-            if (
-                isinstance(resolved_expiration_weeks, bool)
-                or not isinstance(resolved_expiration_weeks, int)
-                or resolved_expiration_weeks < 0
-            ):
-                raise ConfigError(
-                    "Config field 'settings.max_expiration_weeks' must be a nonnegative "
-                    "integer for durable option-chain publication."
-                )
-            row_scope = OptionChainRowScope(
-                schema_version=OPTION_CHAIN_ROW_SCOPE_SCHEMA_VERSION,
-                post_download_filters_enabled=config.enable_filters,
-                max_expiration_weeks=resolved_expiration_weeks,
-                normalized_row_count=sum(
-                    item.normalized_row_count for item in ticker_results
-                ),
-                kept_row_count=sum(item.kept_row_count for item in ticker_results),
-                filtered_row_count=sum(item.filtered_row_count for item in ticker_results),
-                ticker_count=len(ticker_results),
-            )
-            if positions_content is not None:
-                storage.write_artifact(run_id, ArtifactWrite(
-                    artifact_type="sidecar",
-                    content=positions_content,
-                    filename="positions.csv",
-                ))
-            if log_path is not None:
-                storage.write_artifact(run_id, ArtifactWrite(
-                    artifact_type="run_log",
-                    content=_run_log_reference(run_id, log_path),
-                    filename="run_log_reference.json",
-                ))
-            dataset_record = storage.write_dataset(run_id, DatasetWrite(
-                data=export_df,
-                provider=config.data_provider,
-                schema_version=SCHEMA_VERSION,
-                format=config.storage_dataset_format,
-                row_scope=row_scope,
-            ))
-            storage.write_artifact(run_id, ArtifactWrite(
-                artifact_type="sidecar",
-                filename=f"{dataset_record.dataset_id}.valuation.json",
-                content=build_option_valuation_evidence(
-                    combined, export_df, dataset_id=dataset_record.dataset_id,
-                    dataset_content_hash=dataset_record.content_hash, provider=config.data_provider,
-                    assessed_at=datetime.now(tz=timezone.utc).isoformat(),
-                    positions_content_hash=positions_content_hash,
-                ),
-            ))
-            storage.finalize_run(run_id, RunSummary(status="complete"))
-            dataset_handle = storage.get_dataset(dataset_record.dataset_id)
-            if write_csv:
-                try:
+                csv_output_dir = runs_dir / run_id / "output"
+            else:
+                csv_output_dir = runs_dir
+            output_path = csv_output_dir / f"options_engine_output_{timestamp}.csv"
+            latest_path = runs_dir / "options_engine_output_latest.csv"
+            with publication_phase("export_frame_preparation") as counts:
+                export_df = prepare_export_frame([combined])
+                if counts is not None:
+                    counts["row_count"] = len(export_df)
+            positions_content_hash = (hashlib.sha256(positions_content).hexdigest()
+                                      if positions_content is not None else None)
+            file_size_bytes = 0
+            if storage is None:
+                with publication_phase("csv_export") as counts:
                     file_size_bytes = _write_validated_csv_artifacts(
                         export_df,
                         provider=config.data_provider,
                         output_path=output_path,
                         latest_path=latest_path,
-                        publication_id=f"compatibility-{dataset_record.dataset_id}",
+                        publication_id=f"csv-only-{timestamp}",
                         source_frame=combined,
                         positions_content_hash=positions_content_hash,
                         positions_content=positions_content,
                     )
-                    csv_written = True
-                except Exception as exc:  # pylint: disable=broad-exception-caught
-                    logger.warning(
-                        "compatibility_csv_write_failed dataset_id=%s error=%s",
-                        dataset_record.dataset_id,
-                        compact_exception_summary(exc),
-                        exc_info=True,
+                    if counts is not None:
+                        counts["byte_count"] = file_size_bytes
+                csv_written = True
+
+            if storage is not None and run_id is not None:
+                resolved_expiration_weeks = config.max_expiration_weeks
+                if (
+                    isinstance(resolved_expiration_weeks, bool)
+                    or not isinstance(resolved_expiration_weeks, int)
+                    or resolved_expiration_weeks < 0
+                ):
+                    raise ConfigError(
+                        "Config field 'settings.max_expiration_weeks' must be a nonnegative "
+                        "integer for durable option-chain publication."
                     )
-            iv_history_summary = _ingest_iv_history_for_dataset(
-                dataset_record,
-                export_df,
-                config,
-                storage,
-                logger,
-            )
+                row_scope = OptionChainRowScope(
+                    schema_version=OPTION_CHAIN_ROW_SCOPE_SCHEMA_VERSION,
+                    post_download_filters_enabled=config.enable_filters,
+                    max_expiration_weeks=resolved_expiration_weeks,
+                    normalized_row_count=sum(
+                        item.normalized_row_count for item in ticker_results
+                    ),
+                    kept_row_count=sum(item.kept_row_count for item in ticker_results),
+                    filtered_row_count=sum(item.filtered_row_count for item in ticker_results),
+                    ticker_count=len(ticker_results),
+                )
+                if positions_content is not None or log_path is not None:
+                    with publication_phase("sidecar_artifacts"):
+                        if positions_content is not None:
+                            storage.write_artifact(run_id, ArtifactWrite(
+                                artifact_type="sidecar",
+                                content=positions_content,
+                                filename="positions.csv",
+                            ))
+                        if log_path is not None:
+                            storage.write_artifact(run_id, ArtifactWrite(
+                                artifact_type="run_log",
+                                content=_run_log_reference(run_id, log_path),
+                                filename="run_log_reference.json",
+                            ))
+                with publication_phase("dataset_write"):
+                    dataset_record = storage.write_dataset(run_id, DatasetWrite(
+                        data=export_df,
+                        provider=config.data_provider,
+                        schema_version=SCHEMA_VERSION,
+                        format=config.storage_dataset_format,
+                        row_scope=row_scope,
+                    ))
+                with publication_phase("sidecar_artifacts"):
+                    storage.write_artifact(run_id, ArtifactWrite(
+                        artifact_type="sidecar",
+                        filename=f"{dataset_record.dataset_id}.valuation.json",
+                        content=build_option_valuation_evidence(
+                            combined, export_df, dataset_id=dataset_record.dataset_id,
+                            dataset_content_hash=dataset_record.content_hash,
+                            provider=config.data_provider,
+                            assessed_at=datetime.now(tz=timezone.utc).isoformat(),
+                            positions_content_hash=positions_content_hash,
+                        ),
+                    ))
+                with publication_phase("run_finalization"):
+                    storage.finalize_run(run_id, RunSummary(status="complete"))
+                    dataset_handle = storage.get_dataset(dataset_record.dataset_id)
+                if write_csv:
+                    try:
+                        with publication_phase("csv_export") as counts:
+                            file_size_bytes = _write_validated_csv_artifacts(
+                                export_df,
+                                provider=config.data_provider,
+                                output_path=output_path,
+                                latest_path=latest_path,
+                                publication_id=f"compatibility-{dataset_record.dataset_id}",
+                                source_frame=combined,
+                                positions_content_hash=positions_content_hash,
+                                positions_content=positions_content,
+                            )
+                            if counts is not None:
+                                counts["byte_count"] = file_size_bytes
+                        csv_written = True
+                    except Exception as exc:  # pylint: disable=broad-exception-caught
+                        logger.warning(
+                            "compatibility_csv_write_failed dataset_id=%s error=%s",
+                            dataset_record.dataset_id,
+                            compact_exception_summary(exc),
+                            exc_info=True,
+                        )
+                iv_history_summary = _ingest_iv_history_for_dataset(
+                    dataset_record,
+                    export_df,
+                    config,
+                    storage,
+                    logger,
+                )
 
-        print()
-        if csv_written:
-            print(f"Saved: {output_path}")
-        if price_context_path is not None:
-            print(f"Price context: {price_context_path}")
-        if dataset_record is not None:
-            artifact_path = Path(dataset_record.location)
-            artifact_size = (
-                format_file_size(artifact_path.stat().st_size)
-                if artifact_path.exists() else "unknown size"
-            )
-            run_short = run_id[:8] if run_id else "?"
-            print(
-                f"Storage: run={run_short}  "
-                f"artifact={artifact_path}  {artifact_size}"
-            )
-        if iv_history_summary is not None:
-            print(f"IV history: {iv_history_summary}")
+            print()
+            if csv_written:
+                print(f"Saved: {output_path}")
+            if price_context_path is not None:
+                print(f"Price context: {price_context_path}")
+            if dataset_record is not None:
+                artifact_path = Path(dataset_record.location)
+                artifact_size = (
+                    format_file_size(artifact_path.stat().st_size)
+                    if artifact_path.exists() else "unknown size"
+                )
+                run_short = run_id[:8] if run_id else "?"
+                print(
+                    f"Storage: run={run_short}  "
+                    f"artifact={artifact_path}  {artifact_size}"
+                )
+            if iv_history_summary is not None:
+                print(f"IV history: {iv_history_summary}")
 
-        if csv_written:
-            file_size = format_file_size(file_size_bytes)
-            summary = f"rows={row_count}  size={file_size}  dropped={filtered_out_rows}"
-        else:
-            summary = f"rows={row_count}  dropped={filtered_out_rows}"
-        print(summary)
+            if csv_written:
+                file_size = format_file_size(file_size_bytes)
+                summary = f"rows={row_count}  size={file_size}  dropped={filtered_out_rows}"
+            else:
+                summary = f"rows={row_count}  dropped={filtered_out_rows}"
+            print(summary)
 
-        logger.info(
-            "run_finished ticker_frames=%s rows_written=%s file_size_bytes=%s"
-            " also_csv=%s run_id=%s",
-            len(ticker_frames),
-            row_count,
-            file_size_bytes,
-            csv_written,
-            run_id,
-        )
-        return dataset_handle
+            logger.info(
+                "run_finished ticker_frames=%s rows_written=%s file_size_bytes=%s"
+                " also_csv=%s run_id=%s",
+                len(ticker_frames),
+                row_count,
+                file_size_bytes,
+                csv_written,
+                run_id,
+            )
+            return dataset_handle
     except (OptionChainDataIntegrityError, OptionChainSchemaCompatibilityError) as exc:
         print(f"\nFatal error: {exc}")
         if logger:

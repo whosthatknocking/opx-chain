@@ -14,6 +14,7 @@ from opx_chain.integrity import (
     evaluate_option_chain_dataset_facts_status,
     evaluate_option_chain_integrity_status,
 )
+from opx_chain.publication_timing import publication_phase
 from opx_chain.storage._disk import content_hash_for_bytes
 from opx_chain.storage.integrity import (
     prepare_option_chain_dataset,
@@ -167,11 +168,12 @@ class MemoryBackend:  # pylint: disable=too-many-instance-attributes
                 facts=prepared.dataset_facts,
                 row_scope=dataset.row_scope,
             )
-            self._datasets.append(record)
-            self._dataset_bytes[dataset_id] = bytes(prepared.content)
-            self._runs[run_id].dataset_id = dataset_id
-            if self._runs[run_id].status == "complete":
-                self._prune_datasets()
+            with publication_phase("storage_publication"):
+                self._datasets.append(record)
+                self._dataset_bytes[dataset_id] = bytes(prepared.content)
+                self._runs[run_id].dataset_id = dataset_id
+                if self._runs[run_id].status == "complete":
+                    self._prune_datasets()
             return record
 
     def write_artifact(self, run_id: str, artifact: ArtifactWrite) -> ArtifactRecord:

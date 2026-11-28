@@ -2,10 +2,14 @@
 # pylint: disable=duplicate-code,too-many-lines
 
 import builtins
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import replace
+import datetime as dt
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+from uuid import UUID
 import hashlib
 import json
 
@@ -19,10 +23,14 @@ from opx_chain.integrity import (
     OptionChainDataIntegrityError,
     OptionChainIntegrityBoundary,
 )
+from opx_chain.iv_history import IVHistoryStore
+from opx_chain.iv_history_backfill import run_iv_history_backfill
 from opx_chain.providers.base import ProviderQuotaError
+from opx_chain.publication_timing import publication_observer
 from opx_chain.runlog import logger_name
 from opx_chain.storage.memory import MemoryBackend
 from opx_chain.storage.filesystem import FilesystemBackend
+from opx_chain.storage.history_snapshot import HistorySnapshotWindow
 from opx_chain.storage.sqlite_indexed import SqliteIndexedBackend
 from opx_chain.valuation_evidence import parse_option_valuation_evidence
 from opx_chain.validate import ValidationFinding
@@ -82,6 +90,300 @@ def _fetcher_patches(tmp_path: Path, config, backend, ticker_df=None, validation
         patch.object(fetcher, "validate_export_frame", return_value=validation_findings),
         patch.object(fetcher, "get_storage_backend", return_value=backend),
     ]
+
+
+_PUBLICATION_TIME = dt.datetime(2026, 8, 21, 15, 30, tzinfo=dt.timezone.utc)
+_PUBLICATION_RUN_ID = "12345678-0000-4000-8000-000000000001"
+
+
+@contextmanager
+def _publication_fetch(root, backend, format_name, events):
+    """Freeze only wall clocks and persisted IDs; leave the timer clock real."""
+    from opx_chain import fetcher  # pylint: disable=import-outside-toplevel
+
+    config = make_runtime_config(storage_enabled=backend is not None,
+                                 storage_dataset_format=format_name)
+    positions = root.parent / "positions.csv"
+    positions.write_bytes(b"Symbol\nTSLA\n")
+    clock = SimpleNamespace(now=_PUBLICATION_TIME.astimezone)
+    ids = iter(UUID(f"12345678-0000-4000-8000-{i:012x}") for i in range(1, 10))
+    with ExitStack() as stack:
+        for item in _fetcher_patches(root, config, backend):
+            stack.enter_context(item)
+        logger = MagicMock()
+        fetcher.create_run_logger.return_value = (logger, root.parent / "run.log")
+        stack.enter_context(patch.object(fetcher, "datetime", clock))
+        stack.enter_context(patch("opx_chain.storage.integrity._utc_now",
+                                  return_value=_PUBLICATION_TIME))
+        if backend is not None:
+            module = type(backend).__module__
+            stack.enter_context(patch(f"{module}.uuid", SimpleNamespace(uuid4=ids.__next__)))
+            if isinstance(backend, MemoryBackend):
+                stack.enter_context(patch(f"{module}.datetime", clock))
+            else:
+                stack.enter_context(patch(f"{module}.utc_now", return_value=_PUBLICATION_TIME))
+        iv = stack.enter_context(patch.object(
+            fetcher, "run_iv_history_backfill", return_value=SimpleNamespace(rows=())
+        ))
+        if events is not None:
+            stack.enter_context(publication_observer(
+                events.append, run_id="offline-parity", attempt_id="fetch"
+            ))
+        yield SimpleNamespace(
+            stack=stack, positions=positions, logger=logger, iv=iv,
+            acquire_lock=fetcher.acquire_fetcher_lock, release_lock=fetcher.release_fetcher_lock,
+            set_override=fetcher.set_runtime_config_override,
+        )
+
+
+def _publication_backend(root, name):
+    if name == "filesystem":
+        return FilesystemBackend(root / "runs", root / "debug")
+    if name == "sqlite":
+        return SqliteIndexedBackend(root / "chain.db", root / "runs", root / "debug")
+    return MemoryBackend() if name == "memory" else None
+
+
+def _publication_files(root):
+    """Read persisted exports and receipts, not backend implementation metadata."""
+    return {path.relative_to(root).as_posix(): path.read_bytes()
+            for directory in (root / "output", root / "runs")
+            for path in directory.rglob("*")
+            if path.is_file() and (path.suffix in {".csv", ".parquet"}
+                                   or path.name.endswith(".valuation.json")
+                                   or path.name == "run_log_reference.json")}
+
+
+def _publication_events(events, *, run_id, tail_status):
+    assert 0 < len(events) <= 21
+    assert {event.schema_version for event in events} == {"1.0"}
+    assert {event.chain_run_id for event in events} == {run_id}
+    terminal = {event.phase: event for event in events if event.status != "started"}
+    assert len(terminal) == sum(event.status != "started" for event in events)
+    tail = terminal["publication_tail"]
+    assert tail.status == tail_status
+    assert tail.parent_phase is None
+    assert 0 <= tail.timed_union_ns <= tail.elapsed_ns
+    assert tail.timed_union_ns == sum(
+        event.elapsed_ns for event in terminal.values()
+        if event.parent_phase == "publication_tail"
+    )
+    return terminal
+
+
+def _storage_publication_result(backend, case, fetch):
+    finalize = backend.finalize_run
+
+    def checked_finalize(run_id, summary):
+        assert backend.list_datasets() == []
+        finalize(run_id, summary)
+        assert len(backend.list_datasets()) == 1
+
+    case.stack.enter_context(patch.object(backend, "finalize_run", checked_finalize))
+    write_artifact = case.stack.enter_context(patch.object(
+        backend, "write_artifact", wraps=backend.write_artifact
+    ))
+    handle = fetch(positions_path=case.positions)
+    assert backend.get_run(handle.run_id).status == "complete"
+    assert [record.dataset_id for record in backend.list_datasets()] == [handle.dataset_id]
+    assert len(backend.load_validated_option_chain_dataset(handle.dataset_id).frame) == 2
+    case.iv.assert_called_once()
+    assert case.iv.call_args.kwargs["dataset_ids"] == (handle.dataset_id,)
+    content = (backend._dataset_bytes[handle.dataset_id]  # pylint: disable=protected-access
+               if isinstance(backend, MemoryBackend) else Path(handle.location).read_bytes())
+    assert hashlib.sha256(content).hexdigest() == handle.content_hash
+    artifacts = [call.args[1] for call in write_artifact.call_args_list]
+    assert [artifact.filename for artifact in artifacts] == [
+        "positions.csv", "run_log_reference.json", f"{handle.dataset_id}.valuation.json",
+    ]
+    return content, replace(handle, location=""), artifacts
+
+
+def _assert_successful_publication_events(events, *, csv_only):
+    terminal = _publication_events(
+        events, run_id=None if csv_only else _PUBLICATION_RUN_ID, tail_status="completed",
+    )
+    assert terminal["csv_export"].status == "completed"
+    assert dict(terminal["export_frame_preparation"].counts)["row_count"] == 2
+    if csv_only:
+        assert terminal["dataset_write"].status == "skipped"
+    else:
+        assert terminal["run_finalization"].status == "completed"
+        for name in ("storage_serialization", "storage_readback_validation", "storage_publication"):
+            assert terminal[name].parent_phase == "dataset_write"
+            assert terminal[name].status == "completed"
+
+
+@pytest.mark.parametrize(("backend_name", "format_name"), [
+    ("memory", "csv"), ("filesystem", "csv"), ("filesystem", "parquet"),
+    ("sqlite", "csv"), ("sqlite", "parquet"), ("csv-only", "csv"),
+])
+def test_publication_observer_preserves_fetch_outputs(tmp_path, backend_name, format_name):
+    """Compare the same fetch with the observer absent and present."""
+    from opx_chain import fetcher  # pylint: disable=import-outside-toplevel
+
+    results = []
+    events = []
+    for mode, sink in (("off", None), ("on", events)):
+        root = tmp_path / mode
+        backend = _publication_backend(root, backend_name)
+        with _publication_fetch(root, backend, format_name, sink) as case:
+            if backend is None:
+                assert fetcher.run_fetch(positions_path=case.positions) is None
+                case.iv.assert_not_called()
+                dataset = None
+            else:
+                dataset = _storage_publication_result(backend, case, fetcher.run_fetch)
+        files = _publication_files(root)
+        exports = [content for path, content in files.items()
+                   if Path(path).name.startswith("options_engine_output_") and path.endswith(".csv")
+                   and not path.endswith(".positions.csv")]
+        assert len(exports) == 2 and exports[0] == exports[1]
+        assert sum(path.endswith(".valuation.json") for path in files) >= 2
+        results.append((files, dataset))
+
+    assert results[0] == results[1]
+    _assert_successful_publication_events(events, csv_only=backend_name == "csv-only")
+
+
+def test_publication_observer_preserves_retained_iv_history(tmp_path):
+    """Run actual retained IV ingestion into two disposable stores."""
+    from opx_chain import fetcher  # pylint: disable=import-outside-toplevel
+
+    def fixture_frame(ticker, **_):
+        return _make_ticker_df(ticker).assign(
+            implied_volatility=[.38, .42], delta=[.25, .30], days_to_expiration=30,
+            option_quote_time="2026-03-20T15:30:00Z",
+        )
+
+    def no_provider(*_):
+        pytest.fail("retained IV ingestion must not construct a provider")
+
+    day = dt.date(2026, 3, 20)
+    window = HistorySnapshotWindow("yfinance", ("TEST",), day, day, _PUBLICATION_TIME)
+    results, events = [], []
+    for name, sink in (("off", None), ("on", events)):
+        root = tmp_path / name
+        root.mkdir()
+        store = IVHistoryStore(root / "iv.sqlite")
+        try:
+            with _publication_fetch(root, MemoryBackend(), "csv", sink) as case:
+                case.iv.side_effect = partial(
+                    run_iv_history_backfill, store=store, provider_factory=no_provider,
+                )
+                fetcher.fetch_ticker_option_chain.side_effect = fixture_frame
+                with patch("opx_chain.iv_history.utc_now", return_value=_PUBLICATION_TIME):
+                    handle = fetcher.run_fetch(positions_path=case.positions)
+            results.append((
+                store.snapshot_bundle_rows(window), store.get_sync(dataset_id=handle.dataset_id),
+            ))
+        finally:
+            store.close()
+
+    assert results[0][0]
+    assert results[0][1] is not None and results[0][1].status == "INGESTED"
+    assert results[0] == results[1]
+    terminal = _publication_events(events, run_id=_PUBLICATION_RUN_ID, tail_status="completed")
+    assert terminal["iv_history_ingestion"].status == "completed"
+
+
+def _inject_publication_failure(case, backend, fault, error):
+    """Fail at an existing publication boundary, not inside the observer."""
+    from opx_chain import fetcher  # pylint: disable=import-outside-toplevel
+
+    if fault in {"compatibility-csv", "csv-only"}:
+        case.stack.enter_context(patch.object(
+            fetcher, "_write_validated_csv_artifacts", side_effect=error
+        ))
+    elif fault in {"iv-warning", "interrupt-after-finalization"}:
+        case.iv.side_effect = error
+    else:
+        original = backend.write_artifact
+
+        def write_artifact(run_id, artifact):
+            if (artifact.filename.endswith(".valuation.json") if fault == "receipt"
+                    else artifact.filename == "run_log_reference.json"):
+                raise error
+            return original(run_id, artifact)
+
+        case.stack.enter_context(patch.object(backend, "write_artifact", write_artifact))
+
+
+_PUBLICATION_WARNINGS = {
+    "compatibility-csv": "compatibility_csv_write_failed",
+    "iv-warning": "iv_history_ingest_failed",
+}
+
+
+def _run_faulted_publication(case, backend, fault, error):
+    from opx_chain import fetcher  # pylint: disable=import-outside-toplevel
+
+    prior_override = object()
+    case.stack.enter_context(patch.object(
+        fetcher, "get_runtime_config_override", return_value=prior_override
+    ))
+    _inject_publication_failure(case, backend, fault, error)
+    if fault in _PUBLICATION_WARNINGS:
+        handle = fetcher.run_fetch(positions_path=case.positions)
+        assert handle == backend.get_dataset(handle.dataset_id)
+        assert any(_PUBLICATION_WARNINGS[fault] in call.args[0] and fault in call.args[-1]
+                   for call in case.logger.warning.call_args_list)
+    else:
+        with pytest.raises(type(error)) as captured:
+            fetcher.run_fetch(positions_path=case.positions)
+        assert captured.value is error
+    case.release_lock.assert_called_once_with(
+        case.acquire_lock.return_value, case.acquire_lock.call_args.args[0]
+    )
+    case.set_override.assert_called_with(prior_override)
+
+
+def _storage_failure_result(backend, run_status):
+    run = backend.get_run(_PUBLICATION_RUN_ID)
+    visible = backend.list_datasets()
+    artifacts = backend._artifacts.get(run.run_id, [])  # pylint: disable=protected-access
+    assert run.status == run_status
+    assert bool(visible) == (run_status == "complete")
+    assert len(artifacts) == {"complete": 3, "failed": 2, "interrupted": 0}[run_status]
+    return run, visible, artifacts
+
+
+def _faulted_publication_result(root, sink, capsys, fault, run_status):
+    error = KeyboardInterrupt(fault) if fault.startswith("interrupt-") else OSError(fault)
+    backend = MemoryBackend() if run_status is not None else None
+    with _publication_fetch(root, backend, "csv", sink) as case:
+        _run_faulted_publication(case, backend, fault, error)
+
+    files = _publication_files(root)
+    if fault in {"compatibility-csv", "csv-only", "receipt", "interrupt-before-finalization"}:
+        assert files == {}
+    stdout = capsys.readouterr().out.replace(str(root), "<run>")
+    storage = _storage_failure_result(backend, run_status) if backend is not None else None
+    return files, stdout, case.logger.warning.call_args_list, storage
+
+
+@pytest.mark.parametrize(("fault", "phase", "run_status"), [
+    ("compatibility-csv", "csv_export", "complete"),
+    ("csv-only", "csv_export", None),
+    ("iv-warning", "iv_history_ingestion", "complete"),
+    ("receipt", "sidecar_artifacts", "failed"),
+    ("interrupt-before-finalization", "sidecar_artifacts", "interrupted"),
+    ("interrupt-after-finalization", "iv_history_ingestion", "complete"),
+])
+def test_publication_observer_preserves_fetch_failures(tmp_path, capsys, fault, phase, run_status):
+    """Warnings, fatal errors, and cancellation retain the same side effects."""
+    events = []
+    off = _faulted_publication_result(tmp_path / "off", None, capsys, fault, run_status)
+    on = _faulted_publication_result(tmp_path / "on", events, capsys, fault, run_status)
+    assert off == on
+    phase_status = "cancelled" if fault.startswith("interrupt-") else "failed"
+    terminal = _publication_events(
+        events, run_id=_PUBLICATION_RUN_ID if run_status is not None else None,
+        tail_status="completed" if fault in _PUBLICATION_WARNINGS else phase_status,
+    )
+    assert terminal[phase].status == phase_status
+    if fault in {"receipt", "interrupt-before-finalization"}:
+        assert terminal["run_finalization"].status == "skipped"
 
 
 # ---------------------------------------------------------------------------

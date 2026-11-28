@@ -18,6 +18,7 @@ from opx_chain.integrity import (
     evaluate_option_chain_integrity_status,
 )
 from opx_chain.json_utils import dumps_strict_json, loads_strict_json
+from opx_chain.publication_timing import publication_phase
 from opx_chain.timestamps import datetime_to_iso, iso_to_datetime, utc_now
 from opx_chain.storage.models import (
     ArtifactRecord,
@@ -519,37 +520,38 @@ class FilesystemBackend:
             output_dir.mkdir(parents=True, exist_ok=True)
             artifact_path = (output_dir / f"{dataset_id}.{dataset.format}").resolve()
             record = None
-            try:
-                atomic_write_bytes(artifact_path, prepared.content)
-                record = DatasetRecord(
-                    dataset_id=dataset_id,
-                    run_id=run_id,
-                    created_at=utc_now(),
-                    provider=dataset.provider,
-                    schema_version=dataset.schema_version,
-                    row_count=len(prepared.frame),
-                    format=dataset.format,
-                    location=str(artifact_path),
-                    content_hash=prepared.content_hash,
-                    script_version=dataset.script_version,
-                )
-                record = record_with_validated_metadata(
-                    record,
-                    summary=prepared.integrity,
-                    facts=prepared.dataset_facts,
-                    row_scope=dataset.row_scope,
-                )
-                self._write_meta(record)
-                data = self._read_run(run_id)
-                data["dataset_id"] = dataset_id
-                self._write_run(run_id, data)
-                self._append_dataset_index(record)
-                if data.get("status") == "complete":
-                    self._prune_datasets()
-                return record
-            except Exception:  # pylint: disable=broad-exception-caught
-                self._rollback_dataset_write(record, artifact_path)
-                raise
+            with publication_phase("storage_publication"):
+                try:
+                    atomic_write_bytes(artifact_path, prepared.content)
+                    record = DatasetRecord(
+                        dataset_id=dataset_id,
+                        run_id=run_id,
+                        created_at=utc_now(),
+                        provider=dataset.provider,
+                        schema_version=dataset.schema_version,
+                        row_count=len(prepared.frame),
+                        format=dataset.format,
+                        location=str(artifact_path),
+                        content_hash=prepared.content_hash,
+                        script_version=dataset.script_version,
+                    )
+                    record = record_with_validated_metadata(
+                        record,
+                        summary=prepared.integrity,
+                        facts=prepared.dataset_facts,
+                        row_scope=dataset.row_scope,
+                    )
+                    self._write_meta(record)
+                    data = self._read_run(run_id)
+                    data["dataset_id"] = dataset_id
+                    self._write_run(run_id, data)
+                    self._append_dataset_index(record)
+                    if data.get("status") == "complete":
+                        self._prune_datasets()
+                    return record
+                except Exception:  # pylint: disable=broad-exception-caught
+                    self._rollback_dataset_write(record, artifact_path)
+                    raise
 
     def write_artifact(self, run_id: str, artifact: ArtifactWrite) -> ArtifactRecord:
         """Write artifact bytes to disk and return an ArtifactRecord."""

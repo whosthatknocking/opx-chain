@@ -719,6 +719,31 @@ Callback exceptions are logged and ignored because progress telemetry must not
 abort or invalidate a provider fetch. Dry-run and price-context-only modes do
 not emit ticker progress.
 
+**Optional publication timing** — `opx_chain.publication_timing` exports the
+ten phase names in `PHASES`, a frozen `PublicationTimingEvent` record, and
+`publication_observer(callback, *, run_id, attempt_id)`. Wrap one synchronous
+fetch attempt in this context to observe the local tail after ticker results
+are combined. Supply opaque run and attempt IDs; the event also carries the
+Chain storage run ID when one exists. Dry runs, price-context-only runs, and
+failures before the tail emit no publication timing.
+
+Each named phase emits at most one start and terminal event, or one
+`skipped` event. One final `publication_tail` event gives at most 21
+events per attempt. Events carry schema version `1.0`, phase/status,
+monotonic `perf_counter_ns` clocks, parent phase, and bounded count pairs. Storage
+children are included in `dataset_write`. Split sidecar writes report
+the sum of timed segments, not the first-to-last window. The tail reports
+the union of timed intervals and the unattributed remainder; do not add
+inclusive child durations to wall time. A completed tail can report a
+failed CSV or IV-history phase without turning the original warning into
+a fatal error.
+
+Callbacks run after timed publication work, outside storage locks and
+transactions. Ordinary callback exceptions and callback-raised asyncio
+cancellation are ignored; operator interrupts still propagate. Events contain no
+quote rows, positions, filenames, or exception text. Turning observation
+off does not change the data path, failure handling, or publication order.
+
 **Errors:**
 
 | Condition | Raised |
