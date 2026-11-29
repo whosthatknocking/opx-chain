@@ -425,10 +425,14 @@ class MarketDataProvider(DataProvider):
                 self._debug_call_sequence += 1
                 results_count = _count_payload_rows(decoded)
                 self._dump_debug_payload(url, method, endpoint_label, response, decoded)
+                response_endpoint, ticker, consumed = getattr(response, "extensions", {}).get(
+                    "opx_credit_usage", (endpoint_label, None, None),
+                )
                 print(
                     (
-                        f"marketdata api: {endpoint_label} status={response.status_code} "
-                        f"results_count={results_count}"
+                        f"marketdata api: {response_endpoint} status={response.status_code} "
+                        f"results_count={results_count} ticker={ticker or 'unknown'} "
+                        f"credits_consumed={consumed if consumed is not None else 'unknown'}"
                     )
                 )
                 if not self._is_retryable_response(response) or attempt == self._max_retries():
@@ -441,7 +445,7 @@ class MarketDataProvider(DataProvider):
                     else "transient_retry_in="
                 )
                 print(
-                    f"marketdata api: {endpoint_label} {retry_label}"
+                    f"marketdata api: {response_endpoint} {retry_label}"
                     f"{retry_delay:.2f}s attempt={attempt + 1}/{self._max_retries()} "
                     f"status={response.status_code}"
                 )

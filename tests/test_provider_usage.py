@@ -1,7 +1,7 @@
 """Offline provider-credit normalization, rotation, transport and ordering tests."""
 # pylint: disable=missing-function-docstring,protected-access,redefined-outer-name
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import httpx
@@ -9,7 +9,7 @@ from marketdata.client import MarketDataClient
 import pytest
 
 from opx_chain import provider_usage as usage
-from opx_chain.providers.marketdata import OpxMarketDataClient
+from opx_chain.providers.marketdata import MarketDataProvider, OpxMarketDataClient
 
 
 @pytest.fixture(autouse=True)
@@ -86,9 +86,12 @@ def test_get_is_network_free_and_returns_copies(monkeypatch):
 ])
 def test_refresh_allowlists_and_keeps_error_headers(monkeypatch, status, payload, error):
     calls = []
-    async def request(token, timeout):
+    async def request(token, timeout, generation):
         calls.append((token, timeout))
-        return status, headers("199"), payload
+        observation = usage.capture_response(
+            generation, headers("199"), source="user_endpoint", target=("user", None),
+        )
+        return status, observation, payload
     monkeypatch.setattr(usage, "_request_user", request)
     result = usage.refresh_provider_usage("marketdata")
     assert len(calls) == 1
@@ -110,6 +113,9 @@ def test_user_transport_exact_endpoint_and_no_retry(monkeypatch):
     assert result.error_code == "PROVIDER_ERROR"
     assert len(calls) == 1
     assert str(calls[0].url) == "https://api.marketdata.app/user/"
+    assert usage.get_marketdata_credit_totals() == (
+        usage.MarketDataCreditTotals("user", None, 1, 2, 0),
+    )
 
 
 def test_timeout_preserves_old_observation(monkeypatch):
@@ -120,6 +126,34 @@ def test_timeout_preserves_old_observation(monkeypatch):
     result = usage.refresh_provider_usage("marketdata")
     assert result.error_code == "TIMEOUT"
     assert result.state.observation == before
+    assert not usage.get_marketdata_credit_totals()
+
+
+def test_response_headers_survive_user_body_timeout(monkeypatch):
+    class InterruptedBody(httpx.AsyncByteStream):
+        """Deliver headers and part of the JSON body before timing out."""
+
+        async def __aiter__(self):
+            yield b'{"optionsDataPermissions":'
+            raise httpx.ReadTimeout("body interrupted")
+
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(200, headers=headers("199"), stream=InterruptedBody())
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(usage.httpx, "AsyncClient", lambda **kw: client(
+        **kw, transport=httpx.MockTransport(respond)))
+    result = usage.refresh_provider_usage("marketdata")
+    assert len(calls) == 1
+    assert result.error_code == "TIMEOUT"
+    assert result.state.observation["credits_remaining"] == 199
+    assert result.state.entitlement is None
+    assert usage.get_marketdata_credit_totals() == (
+        usage.MarketDataCreditTotals("user", None, 1, 2, 0),
+    )
 
 
 def test_sdk_response_hook_observes_without_startup_probe(monkeypatch):
@@ -135,6 +169,122 @@ def test_sdk_response_hook_observes_without_startup_probe(monkeypatch):
         client.client.get("/v1/options/chain/TEST/")
     assert len(calls) == 1
     assert usage.get_provider_usage("marketdata").observation["credits_remaining"] == -2
+    assert usage.get_marketdata_credit_totals() == (
+        usage.MarketDataCreditTotals("options_chain", "TEST", 1, 2, 0),
+    )
+
+
+def test_attribution_counts_responses_not_selected_balance(monkeypatch):
+    monkeypatch.setattr(httpx, "Client", lambda **_: pytest.fail("network"))
+    observe = usage.response_observer("test-credential")
+    cases = [
+        ("/v1/options/chain/aapl/?token=do-not-record", "200", "125", 200),
+        ("/v1/options/chain/AAPL/", "300", "2", 429),
+        ("/v1/options/chain/AAPL/", "199", "0", 204),
+        ("/v1/options/chain/MSFT/", "180", "invalid", 200),
+        ("/v1/stocks/quotes/MSFT/", "178", None, 200),
+        ("/v1/stocks/quotes/MSFT,AAPL/", "176", "2", 200),
+        ("/v1/stocks/candles/D/BRK.B/", "175", "1", 203),
+        ("/v1/stocks/earnings/MSFT/", "174", "1", 200),
+        ("/v1/stocks/dividends/MSFT/", "173", "1", 200),
+        ("/unexpected/path/do-not-record", "172", "1", 200),
+    ]
+    for path, remaining, cost, status in cases:
+        request = httpx.Request("GET", "https://api.marketdata.app" + path)
+        response_headers = headers(remaining, **{"X-Api-Ratelimit-Consumed": cost}) if (
+            cost is not None
+        ) else {}
+        observe(httpx.Response(status, headers=response_headers, request=request))
+
+    totals = usage.get_marketdata_credit_totals()
+    assert totals == (
+        usage.MarketDataCreditTotals("options_chain", "AAPL", 3, 127, 0),
+        usage.MarketDataCreditTotals("options_chain", "MSFT", 1, 0, 1),
+        usage.MarketDataCreditTotals("other", None, 1, 1, 0),
+        usage.MarketDataCreditTotals("stocks_candles", "BRK.B", 1, 1, 0),
+        usage.MarketDataCreditTotals("stocks_dividends", "MSFT", 1, 1, 0),
+        usage.MarketDataCreditTotals("stocks_earnings", "MSFT", 1, 1, 0),
+        usage.MarketDataCreditTotals("stocks_quotes", None, 1, 2, 0),
+        usage.MarketDataCreditTotals("stocks_quotes", "MSFT", 1, 0, 1),
+    )
+    assert "do-not-record" not in repr(totals)
+    assert usage.get_provider_usage("marketdata").observation["credits_remaining"] == 172
+
+
+def test_provider_progress_and_retry_count_the_same_http_responses(monkeypatch, capsys):
+    attempts = iter([
+        httpx.Response(503, headers={"Retry-After": "0"}, json={"s": "error"}),
+        httpx.Response(200, headers=headers("199"), json={"s": "ok"}),
+    ])
+
+    def respond(_):
+        response = next(attempts)
+        response.elapsed = timedelta(milliseconds=1)
+        return response
+
+    monkeypatch.setattr(MarketDataClient, "_get_client", lambda _: httpx.Client(
+        base_url="https://api.marketdata.app",
+        transport=httpx.MockTransport(respond),
+    ))
+    provider = MarketDataProvider()
+    monkeypatch.setattr(provider, "_api_token", lambda: "test-credential")
+    monkeypatch.setattr(provider, "_request_interval_seconds", lambda: 0)
+    monkeypatch.setattr(provider, "_max_retries", lambda: 1)
+    response = provider._client()._make_request(
+        "GET", "stocks/quotes/SPY/?mode=live&trace=options/chain/", raise_for_status=False,
+        retry_status_codes=[], populate_rate_limits=False,
+    )
+
+    assert response.status_code == 200
+    assert usage.get_marketdata_credit_totals() == (
+        usage.MarketDataCreditTotals("stocks_quotes", "SPY", 2, 2, 1),
+    )
+    progress = capsys.readouterr().out
+    assert (
+        "stocks_quotes status=503 results_count=0 ticker=SPY credits_consumed=unknown" in progress
+    )
+    assert "stocks_quotes status=200 results_count=0 ticker=SPY credits_consumed=2" in progress
+    assert "options_chain" not in progress
+
+
+def test_credit_attribution_does_not_leak_between_credentials(credential):
+    observe = usage.response_observer("test-credential")
+    request = httpx.Request("GET", "https://api.marketdata.app/v1/options/chain/SPY/")
+    observe(httpx.Response(200, headers=headers(), request=request))
+    assert len(usage.get_marketdata_credit_totals()) == 1
+    credential["api_token"] = "new-credential"
+    stale = httpx.Response(200, headers=headers(), request=request)
+    observe(stale)
+    assert not usage.get_marketdata_credit_totals()
+    assert stale.extensions["opx_credit_usage"] == ("options_chain", "SPY", None)
+    current = usage.response_observer("new-credential")
+    other_origin = httpx.Request("GET", "https://example.test/v1/options/chain/SPY/")
+    current(httpx.Response(200, headers=headers(), request=other_origin))
+    assert not usage.get_marketdata_credit_totals()
+
+
+def test_observer_uses_one_credential_read_when_binding_generation(monkeypatch, credential):
+    reads = iter(({"api_token": "test-credential"}, {"api_token": "rotated"}))
+    monkeypatch.setattr(usage, "get_provider_credentials", lambda _: next(reads))
+    observe = usage.response_observer("test-credential")
+    monkeypatch.setattr(usage, "get_provider_credentials", lambda _: credential)
+    request = httpx.Request("GET", "https://api.marketdata.app/v1/options/chain/SPY/")
+    observe(httpx.Response(200, headers=headers(), request=request))
+    assert usage.get_marketdata_credit_totals() == (
+        usage.MarketDataCreditTotals("options_chain", "SPY", 1, 2, 0),
+    )
+
+
+def test_high_cardinality_coalesces_without_losing_credits(monkeypatch):
+    monkeypatch.setattr(usage, "_MAX_TICKER_BUCKETS", 1)
+    observe = usage.response_observer("test-credential")
+    for ticker in ("SPY", "QQQ", "DIA", "SPY"):
+        request = httpx.Request("GET", f"https://api.marketdata.app/v1/options/chain/{ticker}/")
+        observe(httpx.Response(200, headers=headers(), request=request))
+    assert usage.get_marketdata_credit_totals() == (
+        usage.MarketDataCreditTotals("options_chain", None, 2, 4, 0),
+        usage.MarketDataCreditTotals("options_chain", "SPY", 2, 4, 0),
+    )
 
 
 def test_mismatched_client_token_never_populates_current_credential():

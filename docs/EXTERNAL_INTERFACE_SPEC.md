@@ -1761,7 +1761,9 @@ supported; yfinance/massive return not_supported. The refresh result carries
 CREDIT_EXHAUSTED, CONCURRENCY_LIMIT, TIMEOUT, PROVIDER_ERROR,
 INVALID_USAGE_RESPONSE. Bounded streamed bodies are decoded directly with
 strict JSON parsing; malformed/non-finite JSON preserves valid credit headers
-but reports INVALID_USAGE_RESPONSE. It never exposes raw provider bodies or exceptions.
+but reports INVALID_USAGE_RESPONSE. A body timeout after receipt of the headers
+preserves the credit observation and reports TIMEOUT; entitlement still needs
+a successfully parsed body. The API never exposes raw provider bodies or exceptions.
 
 Observation fields: observed_at (UTC receipt), source (response_headers or
 user_endpoint), credit_limit, credits_remaining, credits_consumed_by_request,
@@ -1778,3 +1780,24 @@ Credential rotation and restart discard observations. Old generation responses
 cannot repopulate them. No database/persistent cache or strategy dependency is
 introduced. Callers own freshness, warnings, refresh single-flight/cooldown,
 and UI. Opening views must call only the network-free getter.
+
+For measuring request cost, `get_marketdata_credit_totals()` returns immutable
+`MarketDataCreditTotals` rows sorted by endpoint and ticker. Labels are
+normalized route names such as `options_chain` or `stocks_candles` and uppercase
+request tickers, never raw URLs, query parameters or credentials. Ticker is
+null for account-level, multi-symbol, contract-only, unrecognized or overflow
+attribution. The registry retains at most 2,048 named ticker/endpoint pairs;
+additional pairs contribute to their endpoint's unattributed row. Each row
+reports `responses`, `observed_credits` (sum of valid consumed headers), and
+`unknown_cost_responses` (missing/invalid consumed headers, not zero credits).
+
+This getter is also network-free. Totals include each observed SDK HTTP
+response, including retry responses, and the explicit usage refresh. Standard
+fetch progress reports the ticker and consumed credits for its response
+(`unknown` when unobserved); reading retained data adds no chain requests to
+these totals. A disconnect with no response, traffic in another process
+(including the isolated benchmark worker), or other clients' requests are not
+included. Totals reset when the process or credential changes, not at the quota
+window boundary; they are diagnostic evidence, not a billing ledger or a
+quota/freshness policy. Effective credit balance still comes from the existing
+usage observation.

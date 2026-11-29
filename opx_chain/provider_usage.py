@@ -39,14 +39,38 @@ class ProviderUsageRefreshResult:
     error_code: str | None = None
 
 
+@dataclass(frozen=True)
+class MarketDataCreditTotals:
+    """Observed response counts and known credits for one request target."""
+    endpoint: str
+    ticker: str | None
+    responses: int
+    observed_credits: int
+    unknown_cost_responses: int
+
+
 _LOCK = threading.RLock()
 _SECRET = secrets.token_bytes(32)
+_MAX_TICKER_BUCKETS = 2048
+_CONSUMED = "credits_consumed_by_request"
+_USER_TARGET = ("user", None)
+_TARGET_PATH = re.compile(
+    r"/v1/(options/(?:chain|expirations|strikes|quotes)|"
+    r"stocks/(?:quotes|prices|earnings|dividends|candles/[A-Za-z0-9]+))/([^/]+)/?"
+)
+_TICKER = re.compile(r"[A-Za-z0-9^][A-Za-z0-9.^_-]{0,23}", re.ASCII)
+
+
 @dataclass
 class _Registry:
     identity: bytes | None = None
     generation: object = field(default_factory=object)
     observation: dict[str, Any] | None = None
     entitlement: dict[str, Any] | None = None
+    credit_totals: dict[tuple[str, str | None], MarketDataCreditTotals] = field(
+        default_factory=dict,
+    )
+    ticker_bucket_count: int = 0
 
 
 _STATE = _Registry()
@@ -62,6 +86,8 @@ def _activate(token: str) -> object:
         if identity != _STATE.identity:
             _STATE.identity, _STATE.generation = identity, object()
             _STATE.observation = _STATE.entitlement = None
+            _STATE.credit_totals.clear()
+            _STATE.ticker_bucket_count = 0
         return _STATE.generation
 
 
@@ -80,16 +106,65 @@ def get_provider_usage(provider: str) -> ProviderUsageState:
         )
 
 
+def get_marketdata_credit_totals() -> tuple[MarketDataCreditTotals, ...]:
+    """Read current-credential HTTP response totals without provider I/O."""
+    with _LOCK:
+        get_provider_usage("marketdata")
+        return tuple(sorted(_STATE.credit_totals.values(),
+                            key=lambda row: (row.endpoint, row.ticker or "")))
+
+
+def _request_target(url: httpx.URL) -> tuple[str, str | None] | None:
+    if url.scheme != "https" or url.host != "api.marketdata.app" or url.port not in (None, 443):
+        return None
+    if url.path.rstrip("/") == "/user":
+        return _USER_TARGET
+    match = _TARGET_PATH.fullmatch(url.path)
+    if match is None:
+        return ("other", None)
+    route, symbol = match.groups()
+    endpoint = "_".join(route.split("/")[:2])
+    # A combined request has one cost. Do not fan it out or guess an OCC root.
+    ticker = symbol.upper() if _TICKER.fullmatch(symbol) and endpoint != "options_quotes" else None
+    return endpoint, ticker
+
+
+def _record_credits(target: tuple[str, str | None], consumed: int | None) -> None:
+    endpoint, ticker = target
+    if ticker is not None and target not in _STATE.credit_totals:
+        if _STATE.ticker_bucket_count >= _MAX_TICKER_BUCKETS:
+            ticker = None
+        else:
+            _STATE.ticker_bucket_count += 1
+    key = (endpoint, ticker)
+    previous = _STATE.credit_totals.get(key) or MarketDataCreditTotals(*key, 0, 0, 0)
+    _STATE.credit_totals[key] = MarketDataCreditTotals(
+        endpoint, ticker, previous.responses + 1,
+        previous.observed_credits + (consumed or 0),
+        previous.unknown_cost_responses + (consumed is None),
+    )
+
+
 def response_observer(token: str):
     """Bind passive SDK telemetry to the credential used to create that client."""
     with _LOCK:
-        state = get_provider_usage("marketdata")
-        generation = (state.generation if token == get_provider_credentials(
-            "marketdata").get("api_token") else None)
+        configured = get_provider_credentials("marketdata").get("api_token", "")
+        active_generation = _activate(configured)
+        generation = active_generation if configured and token == configured else None
 
     def observe(response):
         try:
-            capture_response(generation, response.headers)
+            if generation is None:
+                return
+            target = _request_target(response.request.url)
+            if target is None:
+                return
+            candidate = capture_response(generation, response.headers, target=target)
+            # The fetch progress line can show the same observation without
+            # recording a second response or parsing the request URL again.
+            response.extensions["opx_credit_usage"] = (
+                *target, candidate[_CONSUMED] if candidate is not None else None,
+            )
         except Exception:  # pylint: disable=broad-exception-caught
             # Optional telemetry cannot alter ordinary provider success or failure.
             pass
@@ -119,7 +194,7 @@ def _parse_headers(headers: Mapping[str, str], source: str) -> dict[str, Any] | 
         "observed_at": _now().isoformat(), "source": source,
         "credit_limit": _integer(normalized.get(prefix + "limit"), 1),
         "credits_remaining": _integer(normalized.get(prefix + "remaining")),
-        "credits_consumed_by_request": _integer(normalized.get(prefix + "consumed"), 0),
+        _CONSUMED: _integer(normalized.get(prefix + "consumed"), 0),
         "reset_at": reset,
     }
 
@@ -156,7 +231,8 @@ def _prefer(candidate: dict[str, Any], current: dict[str, Any] | None) -> bool:
 
 
 def capture_response(generation: object, headers: Mapping[str, str], *,
-                     source: str = "response_headers") -> dict[str, Any] | None:
+                     source: str = "response_headers",
+                     target: tuple[str, str | None] | None = None) -> dict[str, Any] | None:
     """Capture one response atomically; stale credential generations are ignored.
 
     Package-internal producer hook. It must never affect ordinary HTTP behavior.
@@ -164,31 +240,40 @@ def capture_response(generation: object, headers: Mapping[str, str], *,
     candidate = _parse_headers(headers, source)
     with _LOCK:
         current = get_provider_usage("marketdata")
-        if generation is current.generation and candidate is not None:
-            if _prefer(candidate, _STATE.observation):
-                _STATE.observation = candidate
+        if generation is not current.generation:
+            return None
+        if target is not None:
+            _record_credits(target, candidate[_CONSUMED] if candidate is not None else None)
+        if candidate is not None and _prefer(candidate, _STATE.observation):
+            _STATE.observation = candidate
     return candidate
 
 
-async def _request_user(token: str, timeout_seconds: float) -> tuple[int, Mapping[str, str], Any]:
+async def _request_user(
+    token: str, timeout_seconds: float, generation: object,
+) -> tuple[int, dict[str, Any] | None, Any]:
     # Async cancellation gives a total deadline, including pacing and body reads.
-    async def request() -> tuple[int, Mapping[str, str], Any]:
+    async def request() -> tuple[int, dict[str, Any] | None, Any]:
         interval = get_runtime_config().marketdata_request_interval_seconds
         if interval > 0:
             await asyncio.sleep(interval)
         async with httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=False) as client:
             async with client.stream("GET", "https://api.marketdata.app/user/",
                                      headers={"Authorization": f"Bearer {token}"}) as response:
+                # A stalled or invalid body does not invalidate the credit receipt.
+                observation = capture_response(
+                    generation, response.headers, source="user_endpoint", target=_USER_TARGET,
+                )
                 body = bytearray()
                 async for chunk in response.aiter_bytes():
                     body.extend(chunk)
                     if len(body) > 65536:
-                        return response.status_code, response.headers, _INVALID_BODY
+                        return response.status_code, observation, _INVALID_BODY
                 try:
                     payload = loads_strict_json(bytes(body).decode("utf-8"))
                 except ValueError:
                     payload = _INVALID_BODY
-                return response.status_code, response.headers, payload
+                return response.status_code, observation, payload
     return await asyncio.wait_for(request(), timeout=timeout_seconds)
 
 
@@ -224,13 +309,14 @@ def refresh_provider_usage(
         if _activate(token) is not state.generation:
             return ProviderUsageRefreshResult(get_provider_usage(provider))
     try:
-        status, headers, payload = asyncio.run(_request_user(token, min(timeout_seconds, 5.0)))
+        status, candidate, payload = asyncio.run(
+            _request_user(token, min(timeout_seconds, 5.0), state.generation),
+        )
     except (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException):
         return ProviderUsageRefreshResult(get_provider_usage(provider), "TIMEOUT")
     except Exception:  # pylint: disable=broad-exception-caught
         # Optional telemetry must not expose transport/config exceptions.
         return ProviderUsageRefreshResult(get_provider_usage(provider), "PROVIDER_ERROR")
-    candidate = capture_response(state.generation, headers, source="user_endpoint")
     error = _error_code(status, payload)
     if error is None:
         if (payload is _INVALID_BODY or candidate is None or not _complete(candidate)
