@@ -10,11 +10,13 @@ from email.utils import parsedate_to_datetime
 import math
 import time
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 import numpy as np
 import pandas as pd
 from marketdata.client import MarketDataClient
+from marketdata.exceptions import MarketdataHttpError
 from marketdata.input_types.base import Mode, OutputFormat
 from marketdata.sdk_error import MarketDataClientErrorResult
 from scipy.optimize import brentq
@@ -28,13 +30,16 @@ from opx_chain.config import (
     SCRIPT_VERSION,
     get_provider_credentials,
     get_runtime_config,
+    market_calendar_today,
 )
+from opx_chain.integrity import OptionChainDataIntegrityError
 from opx_chain.provider_usage import response_observer
 from opx_chain.json_utils import loads_strict_json, sanitize_json_payload
 from opx_chain.option_types import OPTION_TYPE_CALL, OPTION_TYPE_PUT, OPTION_TYPES
 from opx_chain.paths import get_default_config_path
 from opx_chain.providers.base import (
     DataProvider,
+    OptionChainFetchScope,
     OptionChainFrames,
     ProviderAuthenticationError,
     ProviderQuotaError,
@@ -48,9 +53,18 @@ from opx_chain.providers.base import (
     positive_int_arg,
 )
 from opx_chain.providers._dates import parse_event_date as _parse_event_date
+from opx_chain.providers._marketdata_scope import (
+    MAX_DTE,
+    ScopeUnavailable,
+    exact_quote_payload,
+    plan_held_contracts,
+    quote_matches_session,
+    validate_bounded_rows,
+)
 from opx_chain.quote_sizes import normalize_quote_sizes
 from opx_chain.runlog import get_logger, logger_name
 from opx_chain.schema import SOURCE_QUOTE_COLUMN
+from opx_chain.timestamps import utc_now_timestamp
 from opx_chain.utils import coerce_float, finite_float_or_none, normalize_timestamp
 
 CALLER_USER_AGENT = f"opx-chain/{SCRIPT_VERSION}"
@@ -79,6 +93,22 @@ class _EventDateMetadata:
 
 
 _BLANK_EVENT_DATE = _EventDateMetadata(None, None, None, None)
+
+
+@dataclass
+class _ScopedRequests:
+    attempts: int = 0
+    returned_rows: int = 0
+    credits: int = 0
+    unknown_cost_attempts: int = 0
+
+    def record_response(self, row_count: int, consumed: int | None) -> None:
+        """Count responses while preserving unknown credit costs."""
+        self.returned_rows += row_count
+        if consumed is None:
+            self.unknown_cost_attempts += 1
+        else:
+            self.credits += consumed
 
 
 class OpxMarketDataClient(MarketDataClient):  # pylint: disable=too-few-public-methods
@@ -331,7 +361,7 @@ def _has_reported_eps(value: Any) -> bool:
         return True
 
 
-class MarketDataProvider(DataProvider):
+class MarketDataProvider(DataProvider):  # pylint: disable=too-many-instance-attributes
     """Market-data provider backed by the official Market Data Python SDK."""
 
     name = "marketdata"
@@ -344,6 +374,8 @@ class MarketDataProvider(DataProvider):
         self._client_cache: OpxMarketDataClient | None = None
         self._chain_frame_cache: dict[tuple[str, Mode | None, str | None], pd.DataFrame] = {}
         self._stock_quote_snapshot_cache: dict[tuple[str, Mode | None], dict | None] = {}
+        self._scoped_chain: tuple[str, pd.DataFrame] | None = None
+        self._scoped_requests: _ScopedRequests | None = None
 
     @property
     def external_logger_names(self) -> tuple[str, ...]:
@@ -354,6 +386,10 @@ class MarketDataProvider(DataProvider):
         """Clear process-local ticker caches before a new fetch pipeline call."""
         self._chain_frame_cache.clear()
         self._stock_quote_snapshot_cache.clear()
+        self.finish_scoped_option_chain()
+
+    def finish_scoped_option_chain(self) -> None:
+        self._scoped_chain = None
 
     def _api_token(self) -> str:
         credentials = get_provider_credentials(self.name)
@@ -405,13 +441,18 @@ class MarketDataProvider(DataProvider):
     def _wrap_logged_request(self, wrapped_request):
         """Apply pacing, retry transient failures, and log Market Data responses."""
 
-        def logged_request(method, url, *args, **kwargs):
+        def logged_request(method, url, *args, **kwargs):  # pylint: disable=too-many-locals
             endpoint_label = self._classify_endpoint(url)
+            stats = self._scoped_requests
             for attempt in range(self._max_retries() + 1):
                 self._sleep_for_request_interval()
+                if stats is not None:
+                    stats.attempts += 1
                 try:
                     response = wrapped_request(method, url, *args, **kwargs)
                 except TRANSIENT_REQUEST_EXCEPTIONS as exc:
+                    if stats is not None:
+                        stats.unknown_cost_attempts += 1
                     if attempt == self._max_retries():
                         raise
                     retry_delay = compute_backoff_delay(attempt, self._backoff_seconds())
@@ -422,6 +463,14 @@ class MarketDataProvider(DataProvider):
                     )
                     time.sleep(retry_delay)
                     continue
+                except MarketdataHttpError as exc:
+                    if stats is not None:
+                        response = exc.response
+                        decoded = self._decode_response_json(response)
+                        usage = getattr(response, "extensions", {}).get("opx_credit_usage")
+                        consumed = usage[2] if usage else None
+                        stats.record_response(_count_payload_rows(decoded), consumed)
+                    raise
 
                 decoded = self._decode_response_json(response)
                 self._debug_call_sequence += 1
@@ -430,6 +479,8 @@ class MarketDataProvider(DataProvider):
                 response_endpoint, ticker, consumed = getattr(response, "extensions", {}).get(
                     "opx_credit_usage", (endpoint_label, None, None),
                 )
+                if stats is not None:
+                    stats.record_response(results_count, consumed)
                 print(
                     (
                         f"marketdata api: {response_endpoint} status={response.status_code} "
@@ -531,17 +582,11 @@ class MarketDataProvider(DataProvider):
     @staticmethod
     def _classify_endpoint(url: str) -> str:
         """Reduce SDK URL paths to a stable progress label."""
-        if "options/chain/" in url:
-            return "options_chain"
-        if "stocks/candles/" in url:
-            return "stocks_candles"
-        if "stocks/quotes/" in url:
-            return "stocks_quotes"
-        if "stocks/earnings/" in url:
-            return "stocks_earnings"
-        if "stocks/dividends/" in url:
-            return "stocks_dividends"
-        return "request"
+        paths = (
+            "options/chain", "options/quotes", "stocks/candles",
+            "stocks/quotes", "stocks/earnings", "stocks/dividends",
+        )
+        return next((path.replace("/", "_") for path in paths if f"{path}/" in url), "request")
 
     @staticmethod
     def _raise_if_error(result, *, context: str):
@@ -607,7 +652,8 @@ class MarketDataProvider(DataProvider):
         if cached is not None:
             return cached
 
-        self._debug_call_sequence = 0
+        if self._scoped_requests is None:
+            self._debug_call_sequence = 0
         self._active_debug_ticker = ticker_key
         try:
             chain_kwargs = {
@@ -629,42 +675,198 @@ class MarketDataProvider(DataProvider):
             }
             if not payload:
                 return pd.DataFrame()
-            sizes = {field: payload.pop(field, None) for field, _ in _MARKETDATA_QUOTE_SIZE_FIELDS}
-            frame = provider_payload_to_frame(
-                payload,
-                ticker=ticker_key,
-                provider=self.name,
-            )
-            # Pandas inference can round integer sizes in a column containing nulls.
-            for field, values in sizes.items():
-                if isinstance(values, (list, tuple)) and len(values) == len(frame):
-                    frame[field] = pd.Series(values, index=frame.index, dtype=object)
-            raw_sides = frame.get("side", pd.Series(None, index=frame.index))
-            normalized_sides = raw_sides.astype("string").str.strip().str.lower()
-            call_mask = normalized_sides.isin((OPTION_TYPE_CALL, "c"))
-            put_mask = normalized_sides.isin((OPTION_TYPE_PUT, "p"))
-            invalid_side_rows = frame.loc[~(call_mask | put_mask)]
-            if not invalid_side_rows.empty:
-                validate_option_chain_provider_response(
-                    invalid_side_rows,
-                    pd.DataFrame(),
-                    ticker=ticker_key,
-                    provider=self.name,
-                )
-            validate_option_chain_provider_response(
-                frame.loc[call_mask],
-                frame.loc[put_mask],
-                ticker=ticker_key,
-                provider=self.name,
-            )
-            if "expiration" in frame.columns:
-                frame["expiration_date"] = _normalize_marketdata_expiration_series(
-                    frame["expiration"]
-                )
+            frame = self._chain_payload_frame(payload, ticker_key)
             self._chain_frame_cache[cache_key] = frame
             return frame
         finally:
             self._active_debug_ticker = None
+
+    def _chain_payload_frame(self, payload: dict, ticker: str) -> pd.DataFrame:
+        """Validate Market Data columns before any canonical normalization."""
+        sizes = {field: payload.pop(field, None) for field, _ in _MARKETDATA_QUOTE_SIZE_FIELDS}
+        frame = provider_payload_to_frame(
+            payload,
+            ticker=ticker,
+            provider=self.name,
+        )
+        # Pandas inference can round integer sizes in a column containing nulls.
+        for field, values in sizes.items():
+            if isinstance(values, (list, tuple)) and len(values) == len(frame):
+                frame[field] = pd.Series(values, index=frame.index, dtype=object)
+        raw_sides = frame.get("side", pd.Series(None, index=frame.index))
+        normalized_sides = raw_sides.astype("string").str.strip().str.lower()
+        call_mask = normalized_sides.isin((OPTION_TYPE_CALL, "c"))
+        put_mask = normalized_sides.isin((OPTION_TYPE_PUT, "p"))
+        invalid_side_rows = frame.loc[~(call_mask | put_mask)]
+        if not invalid_side_rows.empty:
+            validate_option_chain_provider_response(
+                invalid_side_rows,
+                pd.DataFrame(),
+                ticker=ticker,
+                provider=self.name,
+            )
+        validate_option_chain_provider_response(
+            frame.loc[call_mask],
+            frame.loc[put_mask],
+            ticker=ticker,
+            provider=self.name,
+        )
+        if "expiration" in frame.columns:
+            frame["expiration_date"] = _normalize_marketdata_expiration_series(
+                frame["expiration"]
+            )
+        return frame
+
+    def _scoped_payload(self, endpoint: str, mode: Mode) -> dict:
+        """Read raw JSON through the same retry, pacing, and credit transport."""
+        response = self._client()._make_request(  # pylint: disable=protected-access
+            method="GET",
+            url=self._raw_endpoint_url(endpoint, mode),
+            raise_for_status=False,
+            retry_status_codes=[],
+            populate_rate_limits=False,
+        )
+        decoded = self._decode_response_json(response)
+        status = response.status_code
+        body = decoded if isinstance(decoded, dict) else {}
+        state = body.get("s")
+        exact = endpoint.startswith("options/quotes/")
+        if state == "no_data" and status in {200, 203, 404}:
+            raise ScopeUnavailable("missing_exact_quote" if exact else "empty_range")
+        try:
+            self._raise_raw_response_if_error(response, context="scoped option request")
+        except ProviderAuthenticationError:
+            raise
+        except ProviderQuotaError:
+            raise ProviderQuotaError(
+                "Market Data scoped option request exceeded its quota"
+            ) from None
+        except RuntimeError as exc:
+            error = str(exc).lower()
+            unsupported = ("unsupported", "not supported", "unrecognized", "unknown")
+            if (not exact and status == 400 and "dte" in error
+                    and any(word in error for word in unsupported)):
+                raise ScopeUnavailable("unsupported_dte_range") from exc
+            raise RuntimeError(
+                f"Market Data scoped option request failed (HTTP {status})"
+            ) from None
+        if state == "error":
+            message = str(body.get("errmsg") or body.get("message") or body.get("error") or "")
+            if any(word in message.lower()
+                   for word in ("unauthorized", "forbidden", "token", "auth")):
+                raise ProviderAuthenticationError(
+                    "Market Data scoped option request failed authentication"
+                )
+            if _is_marketdata_quota_error(message, status):
+                raise ProviderQuotaError("Market Data scoped option request exceeded its quota")
+            raise RuntimeError("Market Data scoped option request returned an error")
+        payload = {field: value for field, value in body.items() if field != "s"}
+        symbols = payload.get("optionSymbol")
+        if status not in {200, 203} or state != "ok" or not isinstance(symbols, list):
+            raise ScopeUnavailable("invalid_scoped_response")
+        if any(not isinstance(column, list) or len(column) != len(symbols)
+               for column in payload.values()):
+            raise ScopeUnavailable("invalid_scoped_response_shape")
+        return payload
+
+    def _fetch_scoped_frame(
+        self, ticker: str, scope: OptionChainFetchScope, mode: Mode,
+        lower_dte: int, upper_dte: int,
+    ) -> pd.DataFrame:  # pylint: disable=too-many-arguments,too-many-positional-arguments
+        planned = plan_held_contracts(scope)
+        if market_calendar_today() != scope.market_date:
+            raise ScopeUnavailable("market_date_changed")
+        payload = self._scoped_payload(
+            f"options/chain/{quote(ticker, safe='')}/?dte={lower_dte}-{upper_dte}", mode,
+        )
+        bounded = self._scoped_payload_frame(payload, ticker)
+        roots = validate_bounded_rows(bounded, ticker, scope)
+        if not planned:
+            if market_calendar_today() != scope.market_date:
+                raise ScopeUnavailable("market_date_changed")
+            return bounded
+        if roots != {ticker}:
+            raise ScopeUnavailable("ambiguous_held_series")
+        exact_rows = self._fetch_held_quotes(ticker, scope, mode, bounded, planned)
+        return pd.concat((bounded, exact_rows), ignore_index=True)
+
+    def _fetch_held_quotes(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+        self, ticker, scope, mode, bounded, planned,
+    ) -> pd.DataFrame:
+        """Acquire only exact held series from a compatible observation."""
+        newest = bounded["updated"].map(normalize_timestamp).max() if "updated" in bounded else None
+        if not quote_matches_session(newest, utc_now_timestamp(), scope.market_date, mode.value):
+            raise ScopeUnavailable("bounded_quote_delivery_unverified")
+        exact_frames = []
+        for symbol, key in planned:
+            if market_calendar_today() != scope.market_date:
+                raise ScopeUnavailable("market_date_changed")
+            exact = self._scoped_payload(f"options/quotes/{symbol}/", mode)
+            exact = exact_quote_payload(exact, symbol, key, bounded, scope.market_date)
+            exact_frames.append(self._scoped_payload_frame(exact, ticker))
+        exact_rows = pd.concat(exact_frames, ignore_index=True)
+        assessed_at = utc_now_timestamp()
+        if market_calendar_today(assessed_at) != scope.market_date:
+            raise ScopeUnavailable("market_date_changed")
+        timestamps = (*exact_rows["updated"], newest)
+        if not all(quote_matches_session(value, assessed_at, scope.market_date, mode.value)
+                   for value in timestamps):
+            raise ScopeUnavailable("exact_quote_delivery_unverified")
+        return exact_rows.sort_values(["strike", "optionSymbol"])
+
+    def _scoped_payload_frame(self, payload: dict, ticker: str) -> pd.DataFrame:
+        """Keep quote refresh on the full path, where it cannot mix scopes."""
+        frame = self._chain_payload_frame(payload, ticker)
+        if not frame.empty and frame["bid"].gt(frame["ask"]).any():
+            raise ScopeUnavailable("scoped_quote_requires_refresh")
+        return frame
+
+    def prepare_scoped_option_chain(self, ticker: str, scope: OptionChainFetchScope) -> bool:
+        """Prepare one complete provider-local frame before the expiry loop."""
+        mode = self._mode()
+        if (not get_runtime_config().marketdata_bounded_chain_fetch
+                or mode is None or mode.value not in ("live", "delayed")):
+            return False
+        lower_dte = (scope.lower_expiry - scope.market_date).days
+        upper_dte = (scope.upper_expiry - scope.market_date).days
+        if not 0 <= lower_dte <= upper_dte <= MAX_DTE:
+            return False
+        if (ticker, mode, None) in self._chain_frame_cache:
+            # The stock snapshot already used a full chain. Reuse exactly that frame.
+            self._scoped_chain = (ticker, self._chain_frame_cache[(ticker, mode, None)])
+            _LOGGER.info("marketdata_scoped_chain ticker=%s outcome=full_snapshot_reuse", ticker)
+            return True
+
+        stats = _ScopedRequests()
+        self._scoped_requests = stats
+        self._active_debug_ticker = ticker
+        outcome, reason = "failed", None
+        try:
+            try:
+                frame = self._fetch_scoped_frame(ticker, scope, mode, lower_dte, upper_dte)
+            except (ScopeUnavailable, OptionChainDataIntegrityError) as exc:
+                reason = str(exc) if isinstance(exc, ScopeUnavailable) else "invalid_scoped_rows"
+                frame = self._chain_frame(ticker, mode)
+                outcome = "full_fallback"
+            else:
+                outcome = "bounded"
+            self._scoped_chain = (ticker, frame)
+        finally:
+            self._scoped_requests = None
+            self._active_debug_ticker = None
+            _LOGGER.info(
+                "marketdata_scoped_chain ticker=%s mode=%s dte=%s-%s outcome=%s "
+                "reason=%s attempts=%s returned_rows=%s known_credits=%s unknown_cost_attempts=%s",
+                ticker, mode.value, lower_dte, upper_dte, outcome, reason, stats.attempts,
+                stats.returned_rows, stats.credits, stats.unknown_cost_attempts,
+            )
+        return True
+
+    def _current_chain(self, ticker: str) -> pd.DataFrame:
+        scoped = self._scoped_chain
+        return scoped[1] if scoped is not None and scoped[0] == ticker else self._chain_frame(
+            ticker, self._mode(),
+        )
 
     def load_underlying_snapshot(self, ticker: str) -> dict:
         """Load the underlying snapshot from the cached Market Data chain payload."""
@@ -932,8 +1134,8 @@ class MarketDataProvider(DataProvider):
             self._active_debug_ticker = None
 
     def list_option_expirations(self, ticker: str) -> list[str]:
-        """Return distinct expiration dates present in the full chain payload."""
-        frame = self._chain_frame(ticker, self._mode())
+        """Return distinct expiration dates present in the current acquisition."""
+        frame = self._current_chain(ticker)
         if frame.empty or "expiration_date" not in frame.columns:
             return []
         expirations = frame["expiration_date"].dropna().astype(str).unique().tolist()
@@ -941,7 +1143,7 @@ class MarketDataProvider(DataProvider):
 
     def load_option_chain(self, ticker: str, expiration_date: str) -> OptionChainFrames:
         """Filter the cached chain payload down to one expiration and split by side."""
-        frame = self._chain_frame(ticker, self._mode())
+        frame = self._current_chain(ticker)
         if frame.empty:
             return OptionChainFrames(calls=pd.DataFrame(), puts=pd.DataFrame())
 
@@ -1060,13 +1262,14 @@ class MarketDataProvider(DataProvider):
                 "underlyingPrice": "underlying_price",
             }
         )
+        if "updated" in df.columns:
+            normalized["option_quote_time"] = normalized["option_quote_time"].map(
+                normalize_timestamp
+            )
         if "underlyingPrice" in df.columns:
             # The chain's stock price belongs to this option snapshot, not the
             # independently fetched (potentially delayed) ticker quote.
-            normalized = normalized.copy()
-            normalized["underlying_price_time"] = normalized["option_quote_time"].map(
-                normalize_timestamp
-            ) if "option_quote_time" in normalized else pd.NaT
+            normalized["underlying_price_time"] = normalized.get("option_quote_time", pd.NaT)
         result = normalize_provider_frame(
             df=normalized,
             underlying_price=underlying_price,

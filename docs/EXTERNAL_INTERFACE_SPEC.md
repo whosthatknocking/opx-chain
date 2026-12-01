@@ -274,11 +274,10 @@ is rejected instead of being ingested under the wrong provider summary.
 **`--fetch-historical` (optional)**
 
 Fetches historical option-chain snapshots from supported providers and writes
-the derived aggregate IV rows directly to `iv-history.db`. This path does not
-write retained option-chain datasets or storage run records. It may consume
-provider API requests, so operators should run `--dry-run` first. V1 supports
-`marketdata`; retained-dataset replay remains the path for existing `yfinance`
-datasets.
+aggregate IV rows directly to `iv-history.db`. V1 supports `marketdata`.
+Usable native end-of-day IV and delta take precedence over local estimates.
+The store retains daily IV aggregates by option type, DTE and delta bucket.
+Retained-dataset replay remains the path for existing `yfinance` datasets.
 
 ```bash
 opx-iv-history-backfill --providers marketdata --tickers TSLA,NVDA --fetch-historical --sessions 25 --dry-run
@@ -286,8 +285,9 @@ opx-iv-history-backfill --providers marketdata --tickers TSLA,NVDA --fetch-histo
 
 **`--sessions <n>` (optional)**
 
-Historical business sessions to fetch when `--fetch-historical` is set.
-Defaults to `20`.
+Number of weekday observation dates to consider when `--fetch-historical` is
+set. Defaults to `20`. The planner can include an exchange holiday, in which
+case that date may yield no observations.
 
 **`--end-date <YYYY-MM-DD>` (optional)**
 
@@ -298,7 +298,8 @@ configured market date.
 
 Reingests datasets even when an `iv_history_syncs` record already exists. In
 historical-fetch mode, refetches provider/ticker/date rows even when local
-coverage already exists.
+coverage already exists and upserts the returned observation buckets.
+Existing buckets with no replacement remain in the store.
 
 **`--recover-corrupt` (optional)**
 
@@ -328,7 +329,9 @@ which is owned by the public recovery function as well as the CLI path.
 For retained-dataset replay, reads matching datasets and reports derived
 aggregate row counts without writing `iv-history.db`. For `--fetch-historical`,
 reports the provider/ticker/date request plan and estimated provider-request
-count without calling provider APIs or writing the store.
+count without calling provider APIs or writing the store. Historical Market
+Data credits depend on how many option symbols each request returns.
+[Market Data chain pricing](https://www.marketdata.app/docs/api/options/chain/#pricing)
 
 Rows are stored independently in `iv-history.db` by
 `(provider, ticker, observation_date, option_type, dte_bucket, delta_bucket)`.

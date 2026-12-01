@@ -84,6 +84,8 @@ api_token = "replace-me"
 # Optional: uncomment to force "live", "cached", or "delayed" mode.
 # If omitted, the SDK/account default applies.
 # mode = "delayed"
+# Experimental DTE range acquisition. Keep off outside an approved comparison.
+bounded_chain_fetch = false
 max_retries = 3
 request_interval_seconds = 0.0
 backoff_seconds = 1.0

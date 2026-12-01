@@ -20,6 +20,7 @@ import pandas as pd
 from opx_chain.config import get_runtime_config
 from opx_chain.normalize import normalize_vendor_option_frame
 from opx_chain.json_utils import to_python_scalar
+from opx_chain.positions import OptionPositionKey
 from opx_chain.storage.atomic import atomic_write_text
 from opx_chain.timestamps import format_utc_compact, format_utc_z_seconds
 
@@ -195,6 +196,16 @@ def _to_json_ready(value):  # pylint: disable=too-many-return-statements
     return str(value)
 
 
+@dataclass(frozen=True)
+class OptionChainFetchScope:
+    """Frozen expiration scope and positions for one ticker acquisition."""
+
+    market_date: date
+    lower_expiry: date
+    upper_expiry: date
+    held_keys: frozenset[OptionPositionKey]
+
+
 class DataProvider(ABC):
     """Abstract market-data provider used by the fetch pipeline."""
 
@@ -202,6 +213,15 @@ class DataProvider(ABC):
 
     def prepare_ticker_fetch(self, ticker: str) -> None:  # pylint: disable=unused-argument
         """Reset provider-local per-ticker state before a new fetch pipeline call."""
+
+    def prepare_scoped_option_chain(  # pylint: disable=unused-argument
+        self, ticker: str, scope: OptionChainFetchScope,
+    ) -> bool:
+        """Prepare a coherent acquisition and report whether to bypass the expiry cache."""
+        return False
+
+    def finish_scoped_option_chain(self) -> None:
+        """Release any scoped acquisition after its expiry frames are consumed."""
 
     @property
     def external_logger_names(self) -> tuple[str, ...]:

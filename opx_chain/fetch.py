@@ -1,6 +1,6 @@
 """Fetch orchestration using the configured market-data provider."""
 
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from numbers import Integral
 from numbers import Real
 import pickle
@@ -37,6 +37,7 @@ from opx_chain.price_context import (
 from opx_chain.price_history import reconcile_price_history
 from opx_chain.quote_quarantine import quarantine_unusable_quotes
 from opx_chain.providers.base import (
+    OptionChainFetchScope,
     OptionChainFrames,
     ProviderAuthenticationError,
     ProviderQuotaError,
@@ -363,6 +364,7 @@ def fetch_ticker_option_chain(  # pylint: disable=too-many-arguments,too-many-po
     ticker = _normalize_requested_ticker(ticker)
     skip_events = strict_bool_arg(skip_events, name="skip_events")
     provider = None
+    scoped_acquisition = False
     try:
         config = get_runtime_config()
         cache = get_provider_cache(config)
@@ -409,14 +411,22 @@ def fetch_ticker_option_chain(  # pylint: disable=too-many-arguments,too-many-po
         all_normalized_rows = []
         raw_contract_count = 0
         raw_expiration_count = 0
+        positions = position_set or EMPTY_POSITION_SET
+        held_keys = frozenset(key for key in positions.option_keys if key.ticker == ticker)
+        held_expirations = {key.expiration_date for key in held_keys}
+        min_days = 0 if ticker in positions.tickers else 1
+        prepare_scope = getattr(provider, "prepare_scoped_option_chain", None)
+        if config.max_expiration is not None and callable(prepare_scope):
+            scoped_acquisition = prepare_scope(ticker, OptionChainFetchScope(
+                market_date=config.today,
+                lower_expiry=config.today + timedelta(days=min_days),
+                upper_expiry=date.fromisoformat(config.max_expiration),
+                held_keys=held_keys,
+            ))
         available_expirations = provider.list_option_expirations(ticker)
         usable_expirations = []
         skipped_for_max_expiration = 0
         skipped_for_past_expiration = 0
-        positions = position_set or EMPTY_POSITION_SET
-        held_expirations = {
-            key.expiration_date for key in positions.option_keys if key.ticker == ticker
-        }
         for expiration_date in available_expirations:
             if (config.max_expiration is not None
                     and expiration_date > config.max_expiration
@@ -427,7 +437,6 @@ def fetch_ticker_option_chain(  # pylint: disable=too-many-arguments,too-many-po
             exp_date = datetime.strptime(expiration_date, "%Y-%m-%d").date()
             days_until = (exp_date - config.today).days
             # Keep today's expiration for any portfolio exposure to the ticker; drop past.
-            min_days = 0 if ticker in positions.tickers else 1
             if days_until < min_days:
                 skipped_for_past_expiration += 1
                 continue
@@ -468,10 +477,13 @@ def fetch_ticker_option_chain(  # pylint: disable=too-many-arguments,too-many-po
             )
         for expiration_date in usable_expirations:
             chain_key = f"chain:{cache_scope}:{ticker}:{expiration_date}"
-            chain = _cache_get_chain(cache, chain_key)
+            chain = None if scoped_acquisition else _cache_get_chain(cache, chain_key)
             if chain is None:
                 chain = provider.load_option_chain(ticker, expiration_date)
-                _cache_put_chain(cache, chain_key, chain, config.provider_chain_ttl, logger=logger)
+                if not scoped_acquisition:
+                    _cache_put_chain(
+                        cache, chain_key, chain, config.provider_chain_ttl, logger=logger,
+                    )
             validate_option_chain_provider_response(
                 chain.calls,
                 chain.puts,
@@ -730,3 +742,6 @@ def fetch_ticker_option_chain(  # pylint: disable=too-many-arguments,too-many-po
             "error",
             _exception_summary(exc),
         )
+    finally:
+        if scoped_acquisition:
+            provider.finish_scoped_option_chain()

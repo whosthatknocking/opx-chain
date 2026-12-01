@@ -65,6 +65,9 @@ The runtime uses exactly one active provider per run. The selected provider is r
 Runtime interface:
 
 - `DataProvider.prepare_ticker_fetch`
+- `DataProvider.prepare_scoped_option_chain` (optional scoped acquisition;
+  returns true when the shared expiry cache must be bypassed)
+- `DataProvider.finish_scoped_option_chain` (release ticker-local scope state)
 - `DataProvider.external_logger_names`
 - `DataProvider.debug_dump_payload`
 - `DataProvider.load_ticker_events`

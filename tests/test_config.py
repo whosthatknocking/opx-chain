@@ -41,6 +41,7 @@ def test_load_runtime_config_uses_defaults_when_file_is_absent(tmp_path: Path):
     assert config.data_provider == "yfinance"
     assert config.massive_api_key is None
     assert config.marketdata_api_token is None
+    assert config.marketdata_bounded_chain_fetch is False
     assert config.marketdata_max_retries == 3
     assert config.marketdata_request_interval_seconds == 0.0
     assert config.marketdata_backoff_seconds == 1.0
@@ -91,6 +92,15 @@ def test_example_config_does_not_force_marketdata_mode():
     raw_config = tomllib.loads(config_path.read_text(encoding="utf-8"))
 
     assert "mode" not in raw_config["providers"]["marketdata"]
+    assert raw_config["providers"]["marketdata"]["bounded_chain_fetch"] is False
+
+
+def test_load_marketdata_bounded_fetch_opt_in(tmp_path):
+    """Accept the bounded-fetch setting independently of the provider mode."""
+    path = tmp_path / "chain.toml"
+    path.write_text("[providers.marketdata]\nbounded_chain_fetch = true\n", encoding="utf-8")
+
+    assert load_runtime_config(path).marketdata_bounded_chain_fetch is True
 
 
 def test_load_runtime_config_uses_eastern_market_calendar_for_today(tmp_path: Path, monkeypatch):

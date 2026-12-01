@@ -208,6 +208,8 @@ Canonical runtime interface:
 ```python
 class DataProvider(ABC):
     def prepare_ticker_fetch(self, ticker: str) -> None: ...
+    def prepare_scoped_option_chain(self, ticker: str, scope: OptionChainFetchScope) -> bool: ...
+    def finish_scoped_option_chain(self) -> None: ...
     @property
     def external_logger_names(self) -> tuple[str, ...]: ...
     def debug_dump_payload(self, ticker: str, label: str, payload) -> Path | None: ...
@@ -286,9 +288,12 @@ Current characteristics:
 
 - backed by the official `marketdata-sdk-py` client library
 - requires account onboarding and API token setup
-- uses one full `options.chain(..., expiration="all")` request per ticker fetch sequence
+- defaults to one full `options.chain(..., expiration="all")` request per ticker fetch sequence
 - derives expirations and per-expiration option frames from the cached full-chain payload
 - plan access affects data recency; Market Data Free Forever is 24 hours delayed for both stocks and options
+
+The [bounded-fetch plan](MARKETDATA_BOUNDED_FETCH_PLAN.md) describes the
+default-off scoped acquisition and the provider acceptance gate.
 
 Implemented Market Data behavior:
 

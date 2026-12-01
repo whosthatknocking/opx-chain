@@ -264,6 +264,12 @@ be positive. Non-finite TOML floats such as `inf`, `-inf`, and `nan` are invalid
 - `trading_days_per_year = 252`: annualization factor for volatility.
 - `stale_quote_seconds = 10800`: staleness threshold for option and underlying quotes.
 - `max_expiration_weeks = 34`: caps expirations to roughly the next eight months by default. Set it to any positive week count you want, or set it to `0` to disable the expiration cap entirely. Do not use `null`; TOML has no null literal.
+- `[providers.marketdata].bounded_chain_fetch = false`: default-off DTE range
+  acquisition for approved comparisons with explicit `live` or `delayed`
+  mode. It uses the configured expiration window and supplements verified
+  held series outside it. It can use the full chain when the provider's range,
+  coverage or quote timing is uncertain. Leave it off for routine use until
+  the provider comparison is complete.
 
 #### Optional Price Context Defaults
 
@@ -314,12 +320,32 @@ see the provider/ticker/date request plan:
 opx-iv-history-backfill --providers marketdata --tickers TSLA,NVDA,GOOGL --fetch-historical --sessions 25 --dry-run
 ```
 
+The dry run counts planned provider/ticker/date requests before retries.
+It skips dates that already have observations unless `--refresh` is set.
+Market Data bills historical chains per 1,000 returned option symbols, so
+the credit total depends on the response size.
+[Market Data chain pricing](https://www.marketdata.app/docs/api/options/chain/#pricing)
+
 Then omit `--dry-run` to write aggregate rows to `iv-history.db`. Historical
-fetch mode writes only the IV-history store; it does not create retained chain
-datasets or pipeline run records. V1 supports MarketData historical chains.
-When MarketData historical snapshots omit vendor IV and delta, the backfill
-derives them from the historical quote price, strike, expiration, and underlying
-price before storing aggregate IV observations.
+fetch supports Market Data and writes only the IV-history store. Market Data
+now supplies end-of-day IV and Greeks for historical quotes back to July 1,
+2010, within your plan's coverage. Requests use Market Data's default models,
+Bjerksund–Stensland for American-style options and Black–Scholes–Merton for
+European-style options. The CLI has no pricing-model override. The backfill
+uses usable provider IV and delta. Where inputs permit, its local
+Black–Scholes fallback uses the configured risk-free rate and can derive IV
+from the last trade if a usable midpoint is unavailable. It stores daily IV
+aggregates by provider,
+ticker, option type, DTE and delta bucket. Per-contract quotes, gamma, theta
+and vega stay outside the backfill store.
+[Market Data historical chain fields and model defaults](https://www.marketdata.app/docs/api/options/chain/#request-parameters)
+
+Existing observations remain eligible for the normal skip path after the
+provider upgrade. To revisit specific sessions, use `--refresh` and review
+its dry-run request count first. Refresh upserts the buckets that the new
+source can produce. It does not rebuild the store or guarantee that every
+existing bucket for that date was recomputed.
+
 Existing yfinance IV history can still coexist in the same store when replayed
 from retained yfinance datasets.
 
@@ -540,12 +566,8 @@ Durable implied-volatility history for volatility advisory features lives in
 option-chain fetches automatically populate it from the just-written dataset;
 `opx-iv-history-backfill` can also replay retained option-chain datasets or
 explicit MarketData historical option-chain fetches when retained datasets are
-too sparse. The historical-fetch path writes only aggregate IV rows and may
-consume provider API requests. MarketData historical snapshots may omit vendor
-IV and delta, so opx-chain derives missing values from the historical option
-quote before aggregation. The store keeps provider-scoped daily aggregate IV
-observations so downstream consumers can compute ticker-wide and DTE-bucket IV
-percentiles without relying on a current-chain proxy.
+too sparse. The store keeps provider-scoped daily aggregate IV observations so
+downstream consumers can compute ticker-wide and DTE-bucket IV percentiles.
 
 Current fields include `support_1`, `support_2`, `resistance_1`,
 `resistance_2`, `20d_high`, `20d_low`, `50dma`, `200dma`, `vwap`,

@@ -123,6 +123,7 @@ class RuntimeConfig:
     viewer_host: str
     viewer_port: int
     config_path: Path
+    marketdata_bounded_chain_fetch: bool = False
     storage_enabled: bool = False
     storage_backend: str = "filesystem"
     storage_max_runs_retained: int = 0
@@ -616,6 +617,13 @@ def load_runtime_config(  # pylint: disable=too-many-locals
         massive_api_key=massive_api_key,
         marketdata_api_token=marketdata_api_token,
         marketdata_mode=marketdata_mode,
+        marketdata_bounded_chain_fetch=_resolve_config_value(
+            marketdata_settings.get("bounded_chain_fetch"),
+            field_name="providers.marketdata.bounded_chain_fetch",
+            default=False,
+            coercer=_coerce_bool,
+            warnings=marketdata_warnings,
+        ),
         marketdata_max_retries=_resolve_config_value(
             marketdata_settings.get("max_retries"),
             field_name="providers.marketdata.max_retries",
@@ -936,6 +944,7 @@ def describe_runtime_config(config: RuntimeConfig) -> tuple[str, ...]:
             "Provider:",
             f"  providers.marketdata.api_token: {token_label}",
             f"  providers.marketdata.mode: {config.marketdata_mode or 'default'}",
+            f"  providers.marketdata.bounded_chain_fetch: {config.marketdata_bounded_chain_fetch}",
             f"  providers.marketdata.max_retries: {config.marketdata_max_retries}",
             f"  providers.marketdata.request_interval_seconds: "
             f"{config.marketdata_request_interval_seconds}",
