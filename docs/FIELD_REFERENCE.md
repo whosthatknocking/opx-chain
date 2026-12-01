@@ -126,6 +126,7 @@ leaves numeric levels blank and uses metadata fields to explain why.
 
 - `bid`: Current best bid. Use it as the conservative executable premium estimate for selling. Higher means more immediate sell-side premium, all else equal.
 - `ask`: Current best ask. Use it as the conservative executable premium estimate for buying.
+- `bid_size`, `ask_size`: Reported contracts at the corresponding bid or ask in the same snapshot. Appended in schema v3. Zero is explicit; missing, malformed, unsupported, or above-`2**53 - 1` values are blank/null. Never inferred from volume, open interest, or the opposite side. Quote refresh replaces both sizes with the refreshed row's evidence; absent size never carries forward. These fields do not change quote, freshness, or scoring calculations.
 - `last_trade_price`: Last reported trade price for the option contract itself, not the underlying stock. Use it as a fallback reference when bid and ask are weak or missing.
 - `volume`: Current session option volume. Use it as a liquidity signal. Higher usually means better trading activity and easier fills.
 - `open_interest`: Open contracts outstanding. Use it to judge market participation and contract depth. Higher usually means deeper, more established trading interest.
@@ -308,6 +309,7 @@ Legend:
 | --- | --- | --- | --- |
 | `bid` | Direct: `bid` | Transformed: `last_quote.bid`, fallback `last_quote.bid_price` | Direct: `bid` |
 | `ask` | Direct: `ask` | Transformed: `last_quote.ask`, fallback `last_quote.ask_price` | Direct: `ask` |
+| `bid_size`, `ask_size` | Blank | Blank | Validated numeric whole counts: `bidSize` -> `bid_size`, `askSize` -> `ask_size` |
 | `last_trade_price` | Transformed: `lastPrice` -> `last_trade_price` | Transformed: `last_trade.price`, fallback `day.close` | Transformed: `last` -> `last_trade_price` (option contract last, not `underlyingPrice`) |
 | `volume` | Direct: `volume` | Direct: `day.volume` | Direct: `volume` |
 | `open_interest` | Transformed: `openInterest` -> `open_interest` | Direct: `open_interest` | Transformed: `openInterest` -> `open_interest` |

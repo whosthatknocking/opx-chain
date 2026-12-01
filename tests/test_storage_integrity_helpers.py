@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 import pandas as pd
 import pytest
 
-from opx_chain import SCHEMA_VERSION
+from opx_chain import SCHEMA_VERSION, SUPPORTED_OPTION_CHAIN_SCHEMA_VERSIONS
 from opx_chain.integrity import (
     OptionChainDataIntegrityError,
     OptionChainDatasetFactsStatus,
@@ -25,6 +25,9 @@ from opx_chain.storage.integrity import (
     validate_stored_option_chain_snapshot,
 )
 from opx_chain.storage.models import DatasetRecord, DatasetWrite
+from opx_chain.storage._disk import content_hash_for_bytes
+from opx_chain.storage.serializers import get_serializer
+from opx_chain.utils import read_dataset_file
 
 
 def _frame(**overrides) -> pd.DataFrame:
@@ -73,12 +76,99 @@ def test_prepare_validates_exact_serialized_bytes_and_derives_facts():
     assert prepared.dataset_facts.tickers == ("SYNTH",)
 
 
-def test_prepare_rejects_unsupported_declared_schema_before_publication():
-    with pytest.raises(OptionChainSchemaCompatibilityError):
+@pytest.mark.parametrize("schema_version", (1, 2, 4))
+def test_prepare_rejects_noncurrent_declared_schema_before_publication(schema_version):
+    assert (SCHEMA_VERSION, SUPPORTED_OPTION_CHAIN_SCHEMA_VERSIONS) == (3, (2, 3))
+    with pytest.raises(OptionChainSchemaCompatibilityError) as error:
         prepare_option_chain_dataset(
-            DatasetWrite(_frame(), "synthetic-provider", SCHEMA_VERSION + 1),
+            DatasetWrite(_frame(), "synthetic-provider", schema_version),
             dataset_id="dataset-1",
         )
+    assert error.value.supported_versions == (3,)
+
+
+@pytest.mark.parametrize("schema_version", (1, 4))
+def test_stored_read_rejects_unknown_schema_before_reading_bytes(schema_version):
+    prepared = prepare_option_chain_dataset(
+        DatasetWrite(_frame(), "synthetic-provider", SCHEMA_VERSION), dataset_id="dataset-1",
+    )
+    with pytest.raises(OptionChainSchemaCompatibilityError) as error:
+        validate_stored_option_chain_snapshot(_record(prepared, schema_version=schema_version), b"")
+    assert error.value.supported_versions == (2, 3)
+
+
+@pytest.mark.parametrize("format_name", ("csv", "parquet"))
+def test_v3_exact_bytes_preserve_nullable_depth(format_name, tmp_path):
+    prepared = prepare_option_chain_dataset(
+        DatasetWrite(
+            _frame(bid_size=0, ask_size=2**53 - 1), "synthetic-provider",
+            SCHEMA_VERSION, format=format_name,
+        ),
+        dataset_id="dataset-1",
+    )
+    artifact = tmp_path / f"chain.{format_name}"
+    artifact.write_bytes(prepared.content)
+    retained = validate_stored_option_chain_snapshot(_record(prepared, format=format_name), prepared.content)
+    assert retained.error is None
+    assert tuple(retained.frame.columns[-2:]) == ("bid_size", "ask_size")
+    projected = read_dataset_file(artifact, columns=["bid_size", "ask_size"])
+    pd.testing.assert_frame_equal(projected, retained.frame.loc[:, projected.columns])
+    assert tuple(projected.dtypes.astype(str)) == ("Int64", "Int64")
+    assert tuple(projected.iloc[0]) == (0, 2**53 - 1)
+
+
+@pytest.mark.parametrize("format_name", ("csv", "parquet"))
+def test_malformed_writer_sizes_are_null_not_known(format_name):
+    prepared = prepare_option_chain_dataset(
+        DatasetWrite(_frame(bid_size=True, ask_size=2**53), "synthetic-provider", SCHEMA_VERSION,
+                     format=format_name),
+        dataset_id="dataset-1",
+    )
+    assert prepared.frame[["bid_size", "ask_size"]].isna().all().all()
+    assert tuple(prepared.frame[["bid_size", "ask_size"]].dtypes.astype(str)) == ("Int64", "Int64")
+
+
+@pytest.mark.parametrize("format_name", ("csv", "parquet"))
+@pytest.mark.parametrize("changed", (2**53 - 2, pd.NA, "drop"))
+def test_prepare_rejects_changed_depth_in_exact_serialized_bytes(format_name, changed, monkeypatch):
+    serializer = get_serializer(format_name)
+    serialize = serializer.serialize_bytes
+
+    def corrupt(frame):
+        frame = frame.copy()
+        if isinstance(changed, str):
+            frame = frame.drop(columns="ask_size")
+        else:
+            frame.loc[0, "ask_size"] = changed
+        return serialize(frame)
+
+    monkeypatch.setattr("opx_chain.storage.integrity.get_serializer", lambda _: serializer)
+    monkeypatch.setattr(serializer, "serialize_bytes", corrupt)
+    with pytest.raises(OptionChainDataIntegrityError) as error:
+        prepare_option_chain_dataset(
+            DatasetWrite(_frame(ask_size=2**53 - 1), "synthetic-provider", SCHEMA_VERSION,
+                         format=format_name),
+            dataset_id="dataset-1",
+        )
+    assert OptionChainIntegrityCode.SERIALIZATION_INTEGRITY_FAILED in error.value.summary.counts_by_code
+
+
+@pytest.mark.parametrize(("format_name", "bad_size"), [
+    ("csv", "NA"), ("csv", "00"), ("csv", "0.5"), ("csv", "0x0"), ("csv", "9007199254740992"),
+    ("parquet", 0.5), ("parquet", -1), ("parquet", 2**53),
+])
+def test_stored_v3_with_matching_hash_rejects_invalid_serialized_sizes(format_name, bad_size):
+    content = get_serializer(format_name).serialize_bytes(_frame(bid_size=bad_size, ask_size=0))
+    prepared = prepare_option_chain_dataset(
+        DatasetWrite(_frame(), "synthetic-provider", SCHEMA_VERSION, format=format_name),
+        dataset_id="dataset-1",
+    )
+    outcome = validate_stored_option_chain_snapshot(
+        _record(prepared, format=format_name, content_hash=content_hash_for_bytes(content)),
+        content,
+    )
+    assert outcome.frame is None
+    assert OptionChainIntegrityCode.DATASET_SCHEMA_INVALID in outcome.error.summary.counts_by_code
 
 
 def test_prepare_rejects_semantic_corruption_before_serialization():

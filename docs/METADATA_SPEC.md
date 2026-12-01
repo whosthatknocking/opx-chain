@@ -301,18 +301,17 @@ as a read-only consumer. These are the fields it depends on from day one:
 | `format` | `DatasetHandle` | Declared serialization format dispatched and checked by the validated loader |
 | `positions_fingerprint` | `RunRecord` | Cross-checked against the pipeline's own positions fingerprint to detect chain/positions mismatch |
 
-**`SCHEMA_VERSION`** (from `opx_chain/__init__.py`) is the most critical
-single field. The downstream consumer imports it directly:
+The downstream consumer checks the declared row schema against the supported
+read versions and uses the validated loader:
 
 ```python
-from opx_chain import SCHEMA_VERSION
-assert handle.schema_version == SCHEMA_VERSION
+from opx_chain import SUPPORTED_OPTION_CHAIN_SCHEMA_VERSIONS
+assert handle.schema_version in SUPPORTED_OPTION_CHAIN_SCHEMA_VERSIONS
 ```
 
-A mismatch means either the opx-chain package has been updated without
-re-fetching, or a stale chain is being reused across a schema boundary.
-Both cases are fatal — the pipeline stops with a clear error message
-before any data is read.
+Unknown versions are rejected. Supported retained versions preserve their
+original declared version and content identity. `SCHEMA_VERSION` is the active
+writer version, not the reader allowlist.
 
 ---
 

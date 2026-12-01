@@ -21,7 +21,9 @@ from opx_chain.config import set_runtime_config_override
 from opx_chain.export import prepare_export_frame
 from opx_chain.providers.base import DataProvider, ProviderAuthenticationError, ProviderQuotaError
 from opx_chain.providers.marketdata import CALLER_USER_AGENT, MarketDataProvider
+from opx_chain.quote_quarantine import quarantine_unusable_quotes
 from opx_chain.runlog import logger_name
+from opx_chain.storage.cache import FilesystemCache
 from opx_chain.storage.filesystem import FilesystemBackend
 from opx_chain.storage.models import DatasetWrite, RunContext, RunSummary
 
@@ -1287,7 +1289,72 @@ def test_base_provider_load_ticker_events_returns_blank_defaults():
     assert pd.isna(events["dividend_amount"])
 
 
-def test_marketdata_to_storage_pipeline_trace(monkeypatch, tmp_path):  # pylint: disable=too-many-statements,too-many-locals
+def test_marketdata_cached_quote_depth_is_replaced_with_refreshed_observation(
+    monkeypatch, tmp_path
+):
+    """A missing refreshed ask size cannot inherit the original cached size."""
+    patch_marketdata_client(monkeypatch)
+    provider = MarketDataProvider()
+    client = fake_client(provider)
+    original = make_chain_result()
+    original.ask[0] = 0
+    monkeypatch.setattr(client, "_chain_result", original)
+    chain = provider.load_option_chain("TSLA", "2026-04-17")
+    cache = FilesystemCache(tmp_path / "provider-cache")
+    key = "chain:marketdata:TSLA:2026-04-17"
+    # Exercise the same raw-frame persistence and decode used by ticker fetch.
+    fetch._cache_put_chain(cache, key, chain, 300)  # pylint: disable=protected-access
+    cached = fetch._cache_get_chain(cache, key)  # pylint: disable=protected-access
+    assert cached is not None
+    normalized = pd.concat([
+        provider.normalize_option_frame(cached.calls, 102.5, "2026-04-17", "call", "TSLA"),
+        provider.normalize_option_frame(cached.puts, 102.5, "2026-04-17", "put", "TSLA"),
+    ], ignore_index=True)
+    assert tuple(normalized.loc[0, ["bid_size", "ask_size"]]) == (10, 14)
+    refreshed = make_chain_result()
+    refreshed.bidSize[0] = 0
+    refreshed.bid[0] = 1.1
+    monkeypatch.setattr(client.options, "chain", lambda *_, **__: {
+        key: value for key, value in vars(refreshed).items() if key != "askSize"
+    })
+
+    result, report = quarantine_unusable_quotes(
+        normalized, provider=provider, ticker="TSLA", underlying_price=102.5,
+    )
+    assert report is not None
+    assert tuple(result.loc[0, ["bid", "ask", "bid_size"]]) == (1.1, 1.4, 0)
+    assert pd.isna(result.loc[0, "ask_size"])
+    assert tuple(result.loc[1, ["bid_size", "ask_size"]]) == (12, 15)
+    evidence = json.loads(report)["affected_quotes"][0]
+    assert (evidence["original_bid_size"], evidence["original_ask_size"]) == ("10", "14")
+    assert (evidence["bid_size"], evidence["ask_size"]) == ("0", "")
+
+
+@pytest.mark.parametrize("bid_size", [
+    None, True, -1, 1.5, "3", "0", float("nan"), float("inf"), 2**53, 10**100,
+])
+def test_marketdata_invalid_sdk_size_is_unavailable(monkeypatch, bid_size):
+    """Malformed sizes are advisory gaps, not a failed quote or a known count."""
+    patch_marketdata_client(monkeypatch)
+    provider = MarketDataProvider()
+    payload = vars(make_chain_result()) | {
+        "bidSize": [bid_size, 2**53 - 1],
+        "askSize": [0],  # Unaligned optional column must not be guessed.
+    }
+    monkeypatch.setattr(fake_client(provider).options, "chain", lambda *_, **__: payload)
+    raw = provider.load_option_chain("TSLA", "2026-04-17")
+    calls = provider.normalize_option_frame(raw.calls, 102.5, "2026-04-17", "call", "TSLA")
+    puts = provider.normalize_option_frame(raw.puts, 102.5, "2026-04-17", "put", "TSLA")
+    assert calls["bid_size"].isna().all()
+    assert puts["bid_size"].iloc[0] == 2**53 - 1
+    assert calls["ask_size"].isna().all() and puts["ask_size"].isna().all()
+    assert calls["bid"].iloc[0] == pytest.approx(1.2)
+
+
+@pytest.mark.parametrize("format_name", ("csv", "parquet"))
+def test_marketdata_to_storage_pipeline_trace(
+    monkeypatch, tmp_path, format_name,
+):  # pylint: disable=too-many-statements,too-many-locals
     """Trace specific field values from the MarketData SDK payload through to the storage artifact.
 
     Fixture data (from make_chain_result):
@@ -1357,6 +1424,8 @@ def test_marketdata_to_storage_pipeline_trace(monkeypatch, tmp_path):  # pylint:
     export_df = prepare_export_frame([fetched])
 
     assert len(export_df) == 2
+    assert tuple(export_df.columns[-2:]) == ("bid_size", "ask_size")
+    assert {"bidSize", "askSize"}.isdisjoint(export_df.columns)
     assert "contract_symbol" in export_df.columns
     assert "bid" in export_df.columns
 
@@ -1373,7 +1442,12 @@ def test_marketdata_to_storage_pipeline_trace(monkeypatch, tmp_path):  # pylint:
     ))
     record = backend.write_dataset(
         run_id,
-        DatasetWrite(data=export_df, provider="marketdata", schema_version=SCHEMA_VERSION),
+        DatasetWrite(
+            data=export_df,
+            provider="marketdata",
+            schema_version=SCHEMA_VERSION,
+            format=format_name,
+        ),
     )
     backend.finalize_run(run_id, RunSummary(status="complete"))
 
@@ -1381,7 +1455,7 @@ def test_marketdata_to_storage_pipeline_trace(monkeypatch, tmp_path):  # pylint:
     assert record.row_count == 2
     assert record.schema_version == SCHEMA_VERSION
     assert record.provider == "marketdata"
-    assert record.format == "csv"
+    assert record.format == format_name
     assert len(record.content_hash) == 64         # SHA-256 hex
     assert record.content_hash.isalnum()
     import os  # pylint: disable=import-outside-toplevel
@@ -1394,7 +1468,7 @@ def test_marketdata_to_storage_pipeline_trace(monkeypatch, tmp_path):  # pylint:
     assert handle.row_count == 2
     assert handle.schema_version == SCHEMA_VERSION
     assert handle.content_hash == record.content_hash
-    assert handle.format == "csv"
+    assert handle.format == format_name
 
     run_record = backend.get_run(run_id)
     assert run_record.status == "complete"
@@ -1403,8 +1477,10 @@ def test_marketdata_to_storage_pipeline_trace(monkeypatch, tmp_path):  # pylint:
     assert run_record.positions_fingerprint == ""
 
     # ── Stage 6: verify the artifact CSV preserves all traced values ─────────
-    artifact_df = pd.read_csv(handle.location)
+    artifact_df = backend.load_validated_option_chain_dataset(handle.dataset_id).frame
     assert len(artifact_df) == 2
+    for field in ("bid_size", "ask_size"):
+        assert str(artifact_df[field].dtype) == "Int64"
 
     call_csv = artifact_df[artifact_df["option_type"] == "call"].iloc[0]
     put_csv = artifact_df[artifact_df["option_type"] == "put"].iloc[0]
@@ -1415,6 +1491,7 @@ def test_marketdata_to_storage_pipeline_trace(monkeypatch, tmp_path):  # pylint:
     assert call_csv["expiration_date"] == "2026-04-17"
     assert call_csv["bid"] == pytest.approx(1.2)
     assert call_csv["ask"] == pytest.approx(1.4)
+    assert (call_csv["bid_size"], call_csv["ask_size"]) == (10, 14)
     assert call_csv["implied_volatility"] == pytest.approx(0.31)
     assert call_csv["delta"] == pytest.approx(0.42)
     assert call_csv["strike"] == pytest.approx(100.0)
@@ -1435,4 +1512,5 @@ def test_marketdata_to_storage_pipeline_trace(monkeypatch, tmp_path):  # pylint:
     assert put_csv["contract_symbol"] == "TSLA260417P00095000"
     assert put_csv["bid"] == pytest.approx(0.8)
     assert put_csv["ask"] == pytest.approx(1.0)
+    assert (put_csv["bid_size"], put_csv["ask_size"]) == (12, 15)
     assert put_csv["underlying_price"] == pytest.approx(102.5)

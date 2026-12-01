@@ -1,5 +1,6 @@
 """Producer-owned portable export/import, with no provider or strategy effects."""
 
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 import json
@@ -11,6 +12,8 @@ import pytest
 
 from conftest import make_option_chain_frame
 from opx_chain import SCHEMA_VERSION
+from opx_chain.export import prepare_export_frame
+from opx_chain.integrity import OptionChainDataIntegrityError
 from opx_chain.iv_history import IVHistoryStore
 from opx_chain.price_history import PriceHistoryStore
 from opx_chain.producer_bundle import (
@@ -22,6 +25,7 @@ from opx_chain.producer_bundle import (
 )
 from opx_chain.storage.filesystem import FilesystemBackend
 from opx_chain.storage.models import DatasetWrite, RunContext, RunSummary, TickerFetchResult
+from opx_chain.storage.serializers import get_serializer
 from opx_chain.storage.sqlite_indexed import SqliteIndexedBackend
 
 SCOPE = {"provider": "marketdata", "entitlement": "test-credential-scope"}
@@ -38,6 +42,8 @@ def _retained(tmp_path, request):
     tickers = ("SYNTH",)
     run = backend.create_run(RunContext(SCOPE["provider"], tickers, "test", "fixture"))
     frame = make_option_chain_frame(rows=2, ticker=tickers[0], provider=SCOPE["provider"])
+    frame["bid_size"] = pd.array([0, None], dtype="Int64")
+    frame["ask_size"] = pd.array([2**53 - 1, 7], dtype="Int64")
     backend.record_ticker_result(run, TickerFetchResult(tickers[0], 2, 2, 2, 0, 1, "ok"))
     dataset = backend.write_dataset(run, DatasetWrite(frame, SCOPE["provider"], SCHEMA_VERSION))
     backend.finalize_run(run, RunSummary(status="complete"))
@@ -107,6 +113,9 @@ def test_round_trip_retains_original_bytes_and_provenance_without_source_directo
     )
     actual = bundle.load_validated_option_chain_dataset(dataset.dataset_id)
     pd.testing.assert_frame_equal(actual.frame, original.frame)
+    assert actual.frame["bid_size"].iloc[0] == 0
+    assert pd.isna(actual.frame["bid_size"].iloc[1])
+    assert actual.frame["ask_size"].iloc[0] == 2**53 - 1
     assert actual.handle.content_hash == original_hash and actual.handle.location.startswith(
         "bundle://"
     )
@@ -138,6 +147,63 @@ def change_manifest(content, change):
     change(manifest)
     raw = json.dumps(manifest).encode()
     return PREFIX + len(raw).to_bytes(4, "big") + raw + content[offset + 4 + size :]
+
+
+@pytest.mark.parametrize("version", (1, 4))
+def test_bundle_rejects_unknown_chain_schema(retained, version):
+    """The bundle envelope version is independent of its chain row version."""
+    content = change_manifest(
+        snapshot(retained), lambda manifest: manifest["dataset"].update(schema_version=version),
+    )
+    with pytest.raises(ValueError, match="producer dataset metadata differs"):
+        import_producer_bundle(content, dataset_id=retained[2].dataset_id, **SCOPE)
+
+
+def _seed_v2_artifact(tmp_path, format_name):
+    """Seed a completed v2 artifact without offering v2 on the write API."""
+    root = tmp_path / "runs"
+    backend = FilesystemBackend(root, tmp_path / "debug")
+    run = backend.create_run(RunContext(SCOPE["provider"], ("SYNTH",), "test", "fixture"))
+    frame = prepare_export_frame([
+        make_option_chain_frame(rows=2, ticker="SYNTH", provider=SCOPE["provider"]),
+    ])
+    data = backend.write_dataset(
+        run, DatasetWrite(frame, SCOPE["provider"], SCHEMA_VERSION, format=format_name),
+    )
+    legacy_frame = frame.drop(columns=["bid_size", "ask_size"])
+    serializer = get_serializer(format_name)
+    content = serializer.serialize_bytes(legacy_frame)
+    path = Path(data.location)
+    path.write_bytes(content)
+    old = replace(data, schema_version=2, content_hash=sha256(content).hexdigest())
+    backend._write_meta(old)  # pylint: disable=protected-access
+    backend._append_dataset_index(old)  # pylint: disable=protected-access
+    backend.finalize_run(run, RunSummary(status="complete"))
+    return backend, root, old, content
+
+
+@pytest.mark.parametrize("format_name", ("csv", "parquet"))
+def test_retained_v2_storage_and_bundle_keep_original_schema_and_bytes(tmp_path, format_name):
+    """Exercise both read boundaries on the old artifact without migration."""
+    backend, root, old, content = _seed_v2_artifact(tmp_path, format_name)
+    checked = backend.load_validated_option_chain_dataset(old.dataset_id)
+    expected = get_serializer(format_name).deserialize_bytes(content, schema_version=2)
+    pd.testing.assert_frame_equal(checked.frame, expected)
+    bundle_bytes = snapshot((backend, root, old, datetime.now(timezone.utc)))
+    assert bundle_bytes.endswith(content)
+    bundle = import_producer_bundle(bundle_bytes, dataset_id=old.dataset_id, **SCOPE)
+    restored = bundle.load_validated_option_chain_dataset(old.dataset_id)
+    pd.testing.assert_frame_equal(restored.frame, expected)
+    for handle in (checked.handle, restored.handle):
+        assert (handle.schema_version, handle.dataset_id, handle.content_hash) == (
+            2, old.dataset_id, old.content_hash,
+        )
+    assert Path(old.location).read_bytes() == content
+    mislabeled = change_manifest(
+        bundle_bytes, lambda manifest: manifest["dataset"].update(schema_version=SCHEMA_VERSION),
+    )
+    with pytest.raises(OptionChainDataIntegrityError):
+        import_producer_bundle(mislabeled, dataset_id=old.dataset_id, **SCOPE)
 
 
 @pytest.mark.parametrize("kind", ["price_history", "iv_history"])

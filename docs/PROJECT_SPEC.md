@@ -374,6 +374,8 @@ Requirements:
 - exported rows include `data_source`
 - shared export stays pinned to the canonical column set
 - the CSV always emits the full canonical column set in canonical order, even when some fields are blank for the active provider
+- schema 3 appends nullable quote-side sizes from the selected Market Data
+  observation; other providers leave them blank and retained v2 has no size columns
 - unexpected provider-specific scratch fields are dropped from export
 - provider-specific branches should not create different CSV shapes
 - shared derived fields such as `quote_quality_score` and `option_score` must be computed consistently across providers

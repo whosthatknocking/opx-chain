@@ -45,6 +45,11 @@ def _quote_failures(frame, ticker, provider, *, ticker_row_count=None):
     return sorted(quote_rows)
 
 
+def _raw_size_text(row, name):
+    value = row.get(name)
+    return "" if value is None else str(value)
+
+
 def quarantine_unusable_quotes(frame, *, provider, ticker, underlying_price):  # pylint: disable=too-many-locals
     """Refresh quote-only failures once; return valid rows and durable evidence.
 
@@ -96,13 +101,13 @@ def quarantine_unusable_quotes(frame, *, provider, ticker, underlying_price):  #
                 "expiration_date": str(expiration),
                 "original_bid": float(original["bid"]),
                 "original_ask": float(original["ask"]),
-                "original_bid_size": str(original.get("bidSize", "")),
-                "original_ask_size": str(original.get("askSize", "")),
+                "original_bid_size": _raw_size_text(original, "bidSize"),
+                "original_ask_size": _raw_size_text(original, "askSize"),
                 "original_provider_mid": str(original.get("mid", "")),
                 "original_quote_time": str(original.get("option_quote_time")),
                 "bid": float(current["bid"]), "ask": float(current["ask"]),
-                "bid_size": str(current.get("bidSize", "")),
-                "ask_size": str(current.get("askSize", "")),
+                "bid_size": _raw_size_text(current, "bidSize"),
+                "ask_size": _raw_size_text(current, "askSize"),
                 "quote_time": str(current.get("option_quote_time")),
                 "refresh_found": replacement is not None,
                 "refresh_error": refresh_error,

@@ -10,9 +10,10 @@ from typing import Mapping
 import pandas as pd
 import numpy as np
 
-from opx_chain import SCHEMA_VERSION
+from opx_chain import SCHEMA_VERSION, SUPPORTED_OPTION_CHAIN_SCHEMA_VERSIONS
 from opx_chain.export import CANONICAL_EXPORT_COLUMNS
-from opx_chain.schema import TIMESTAMP_FIELDS
+from opx_chain.quote_sizes import append_quote_size_columns, validate_serialized_quote_sizes
+from opx_chain.schema import QUOTE_SIZE_FIELDS, TIMESTAMP_FIELDS
 from opx_chain.validate import NUMERIC_FIELDS
 from opx_chain._integrity_validation import (
     project_option_chain_integrity_summary,
@@ -53,9 +54,6 @@ from opx_chain.storage.serializers import get_serializer
 from opx_chain.timestamps import datetime_to_iso, iso_to_datetime
 
 
-SUPPORTED_OPTION_CHAIN_SCHEMA_VERSIONS = (SCHEMA_VERSION,)
-
-
 @dataclass(frozen=True)
 class PreparedOptionChainDataset:
     """Exact serialized bytes plus metadata proven before publication."""
@@ -80,12 +78,14 @@ def _utc_now() -> datetime:
     return datetime.now(tz=timezone.utc)
 
 
-def _schema_compatible(dataset_id: str, schema_version: int) -> None:
-    if schema_version not in SUPPORTED_OPTION_CHAIN_SCHEMA_VERSIONS:
+def _schema_compatible(
+    dataset_id: str, schema_version: int, supported_versions: tuple[int, ...]
+) -> None:
+    if not isinstance(schema_version, int) or schema_version not in supported_versions:
         raise OptionChainSchemaCompatibilityError(
             dataset_id,
             schema_version,
-            SUPPORTED_OPTION_CHAIN_SCHEMA_VERSIONS,
+            supported_versions,
         )
 
 
@@ -143,17 +143,18 @@ def prepare_option_chain_dataset(
 ) -> PreparedOptionChainDataset:
     """Validate, serialize, reparse, and validate exactly what storage will publish."""
     checked_at = checked_at or _utc_now()
-    _schema_compatible(dataset_id, dataset.schema_version)
+    _schema_compatible(dataset_id, dataset.schema_version, (SCHEMA_VERSION,))
     validate_option_chain_frame(
         dataset.data,
         boundary=OptionChainIntegrityBoundary.EXPORT,
         checked_at=checked_at,
         provider=dataset.provider,
     )
+    source = append_quote_size_columns(dataset.data)
     serializer = get_serializer(dataset.format)
     try:
         with publication_phase("storage_serialization") as counts:
-            content = serializer.serialize_bytes(dataset.data)
+            content = serializer.serialize_bytes(source)
             content_hash = content_hash_for_bytes(content)
             if counts is not None:
                 counts["byte_count"] = len(content)
@@ -173,6 +174,7 @@ def prepare_option_chain_dataset(
         ) from exc
     try:
         with publication_phase("storage_readback_validation") as counts:
+            validate_serialized_quote_sizes(frame)
             summary = validate_option_chain_frame(
                 frame,
                 boundary=OptionChainIntegrityBoundary.SERIALIZED_ARTIFACT,
@@ -181,11 +183,11 @@ def prepare_option_chain_dataset(
                 content_hash=content_hash,
                 provider=dataset.provider,
             )
-            if len(frame) != len(dataset.data):
-                raise ValueError(f"row count {len(dataset.data)} became {len(frame)}")
-            if _canonical_identities(frame) != _canonical_identities(dataset.data):
+            if len(frame) != len(source):
+                raise ValueError(f"row count {len(source)} became {len(frame)}")
+            if _canonical_identities(frame) != _canonical_identities(source):
                 raise ValueError("canonical contract identity or row order changed")
-            _assert_canonical_values_preserved(dataset.data, frame)
+            _assert_canonical_values_preserved(source, frame)
             if counts is not None:
                 counts["row_count"] = len(frame)
     except OptionChainDataIntegrityError:
@@ -220,7 +222,9 @@ def _assert_canonical_values_preserved(source: pd.DataFrame, restored: pd.DataFr
         if field not in restored.columns:
             raise ValueError(f"canonical field lost during serialization: {field}")
         before, after = source[field].reset_index(drop=True), restored[field].reset_index(drop=True)
-        if field in TIMESTAMP_FIELDS:
+        if field in QUOTE_SIZE_FIELDS:
+            equal = before.equals(after.astype("Int64"))
+        elif field in TIMESTAMP_FIELDS:
             equal = pd.to_datetime(before, utc=True).dt.as_unit("ns").equals(
                 pd.to_datetime(after, utc=True).dt.as_unit("ns"))
         elif field in NUMERIC_FIELDS:
@@ -344,7 +348,9 @@ def validate_stored_option_chain_snapshot(
 ) -> StoredOptionChainValidation:
     """Validate one immutable byte snapshot and return its durable transition."""
     checked_at = checked_at or _utc_now()
-    _schema_compatible(record.dataset_id, record.schema_version)
+    _schema_compatible(
+        record.dataset_id, record.schema_version, SUPPORTED_OPTION_CHAIN_SCHEMA_VERSIONS
+    )
     actual_hash = content_hash_for_bytes(content)
     if actual_hash != record.content_hash:
         error = _serialization_error(
@@ -365,7 +371,7 @@ def validate_stored_option_chain_snapshot(
         )
     serializer = get_serializer(record.format)
     try:
-        frame = serializer.deserialize_bytes(content)
+        frame = serializer.deserialize_bytes(content, schema_version=record.schema_version)
     except Exception as exc:  # pylint: disable=broad-exception-caught
         error = _serialization_error(
             code=OptionChainIntegrityCode.DATASET_SCHEMA_INVALID,
@@ -394,6 +400,8 @@ def validate_stored_option_chain_snapshot(
         )
         if len(frame) != record.row_count:
             raise ValueError(f"declared {record.row_count} rows; parsed {len(frame)}")
+        if record.schema_version == SCHEMA_VERSION:
+            validate_serialized_quote_sizes(frame)
     except OptionChainDataIntegrityError as error:
         return StoredOptionChainValidation(
             record=record_with_invalid_metadata(record, summary=error.summary),

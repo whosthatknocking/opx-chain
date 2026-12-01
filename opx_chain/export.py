@@ -5,7 +5,8 @@ from pathlib import Path
 import pandas as pd
 
 from opx_chain import SCHEMA_VERSION  # noqa: F401 pylint: disable=unused-import
-from opx_chain.schema import QUALITY_FLAG_FIELDS
+from opx_chain.quote_sizes import append_quote_size_columns
+from opx_chain.schema import QUALITY_FLAG_FIELDS, QUOTE_SIZE_FIELDS
 from opx_chain.storage.atomic import atomic_file_write
 from opx_chain.timestamps import UTC_Z_MICROSECONDS_FORMAT
 
@@ -116,6 +117,7 @@ COLUMN_ORDER = [
     "contract_size",
     "data_source",
     "risk_free_rate_used",
+    *QUOTE_SIZE_FIELDS,
 ]
 CANONICAL_EXPORT_COLUMNS = tuple(COLUMN_ORDER)
 INTEGER_EXPORT_COLUMNS = (
@@ -144,7 +146,7 @@ def coerce_export_column_types(df):
     for column in INTEGER_EXPORT_COLUMNS:
         if column in df.columns:
             df[column] = pd.to_numeric(df[column], errors="coerce").astype("Int64")
-    return df
+    return append_quote_size_columns(df)
 
 
 def prepare_export_frame(ticker_frames) -> pd.DataFrame:

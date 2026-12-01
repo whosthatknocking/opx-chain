@@ -462,7 +462,8 @@ def test_write_dataset_parquet_stores_matching_bytes():
 
     assert record.format == "parquet"
     assert record.location.endswith(".parquet")
-    assert list(result.columns) == list(df.columns)
+    assert list(result.columns) == [*df.columns, "bid_size", "ask_size"]
+    assert result[["bid_size", "ask_size"]].isna().all().all()
     assert len(result) == len(df)
 
 

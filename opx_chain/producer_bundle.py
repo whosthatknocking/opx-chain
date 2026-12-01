@@ -15,7 +15,7 @@ import stat
 from types import MappingProxyType
 from typing import Any
 
-from opx_chain import SCHEMA_VERSION
+from opx_chain import SUPPORTED_OPTION_CHAIN_SCHEMA_VERSIONS
 from opx_chain.event_data import EVENT_DATA_SCHEMA_VERSION, normalize_event_data_provider
 from opx_chain.integrity import (
     OptionChainDatasetFactsStatus,
@@ -561,7 +561,7 @@ def _load_dataset(  # pylint: disable=too-many-arguments
     if (
         data["dataset_id"] != validate_dataset_id(dataset_id)
         or type(data["schema_version"]) is not int
-        or data["schema_version"] != SCHEMA_VERSION
+        or data["schema_version"] not in SUPPORTED_OPTION_CHAIN_SCHEMA_VERSIONS
         or not _positive(data["row_count"])
         or data["format"] not in ("csv", "parquet")
     ):

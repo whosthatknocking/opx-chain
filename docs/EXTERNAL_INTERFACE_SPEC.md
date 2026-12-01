@@ -493,7 +493,7 @@ from opx_chain.config import (
     get_runtime_config_override,
     set_runtime_config_override,
 )
-from opx_chain import SCHEMA_VERSION
+from opx_chain import SCHEMA_VERSION, SUPPORTED_OPTION_CHAIN_SCHEMA_VERSIONS
 ```
 
 `read_dataset_file` is the only stable public import from `opx_chain.utils`;
@@ -782,8 +782,8 @@ semantic validity; §3.7 is the only semantic read boundary.
 
 The consumer should validate:
 - the list is non-empty (no datasets available → cannot proceed)
-- `records[0].schema_version == SCHEMA_VERSION` (schema drift → must re-fetch or
-  update the consumer to handle the new schema before proceeding)
+- `records[0].schema_version in SUPPORTED_OPTION_CHAIN_SCHEMA_VERSIONS`, and
+  that the consumer supports the fields it intends to use from that version
 
 ### 3.5 Obtaining a dataset handle
 
@@ -1017,13 +1017,20 @@ strike rounding or option-type normalization locally.
 ### 5.1 `SCHEMA_VERSION` constant
 
 ```python
-# opx_chain/__init__.py
-SCHEMA_VERSION: int = 2   # incremented on every breaking schema change
+from opx_chain import SCHEMA_VERSION, SUPPORTED_OPTION_CHAIN_SCHEMA_VERSIONS
+
+# SCHEMA_VERSION == 3
+# SUPPORTED_OPTION_CHAIN_SCHEMA_VERSIONS == (2, 3)
 ```
 
 This integer is the join key between the chain artifact and the consumer's field
 expectations. It is written into every `DatasetRecord` and `DatasetHandle` at write
-time.
+time. Schema 3 appends `bid_size` and `ask_size`, in that order. They are
+nullable nonnegative whole-contract counts: CSV uses decimal integers or blank
+cells; Parquet uses nullable signed 64-bit integers. Values above `2**53 - 1`
+are unavailable to preserve exactness for JSON clients. Zero is a reported size;
+null does not describe the size of the quote. Currently only Market Data
+populates these fields, from the matching side of the same option snapshot.
 
 ### 5.2 Breaking vs non-breaking changes
 
@@ -1039,12 +1046,12 @@ time.
 
 ### 5.3 Consumer responsibility
 
-A consumer that detects `schema_version != SCHEMA_VERSION` must not read the
-artifact. It should surface a clear error: `chain schema version mismatch:
-expected {expected}, got {actual}`. The operator must either re-fetch with the
-current `opx-chain` version or update the consumer to support the new schema.
-
-Backward compatibility across schema versions is not guaranteed.
+Use `SUPPORTED_OPTION_CHAIN_SCHEMA_VERSIONS` for reads and `SCHEMA_VERSION`
+for new writes. Validated loads and producer bundles explicitly support v2 and
+v3 and reject other versions. Retained v2 snapshots keep their original
+columns, declared version, dataset ID, bytes and content hash. They have no
+canonical quote-side depth; do not backfill it or use it as known evidence.
+Consumers may impose a narrower requirement when they need v3 fields.
 
 ### 5.4 `PRICE_CONTEXT_SCHEMA_VERSION` constant
 
@@ -1377,9 +1384,9 @@ are present-tense contract notes, not pending TODOs.
 
 ### 7.1 `SCHEMA_VERSION` public constant
 
-`SCHEMA_VERSION` lives in `opx_chain/__init__.py` and is the canonical public
-constant for option-chain artifact schema compatibility. Export and storage code
-read this constant rather than defining a second schema version value.
+`SCHEMA_VERSION` is the current writer schema. The root-level
+`SUPPORTED_OPTION_CHAIN_SCHEMA_VERSIONS` tuple is the explicit supported reader
+set, including retained versions.
 `DatasetRecord.schema_version` and `DatasetHandle.schema_version` carry the
 writer's schema value for downstream compatibility checks.
 

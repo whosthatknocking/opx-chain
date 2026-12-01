@@ -23,7 +23,8 @@ from opx_chain.benchmark_series import (
     daily_series_capability,
 )
 
-SCHEMA_VERSION: int = 2
+SCHEMA_VERSION: int = 3
+SUPPORTED_OPTION_CHAIN_SCHEMA_VERSIONS: tuple[int, ...] = (2, 3)
 
 from opx_chain.integrity import (  # noqa: E402  # pylint: disable=wrong-import-position
     OPTION_CHAIN_ROW_SCOPE_SCHEMA_VERSION,
@@ -35,6 +36,7 @@ from opx_chain.integrity import (  # noqa: E402  # pylint: disable=wrong-import-
 __all__ = [
     "__version__",
     "SCHEMA_VERSION",
+    "SUPPORTED_OPTION_CHAIN_SCHEMA_VERSIONS",
     "ANALYST_FORECAST_SCHEMA_VERSION",
     "fetch_analyst_forecasts",
     "BENCHMARK_SERIES_SCHEMA_VERSION",

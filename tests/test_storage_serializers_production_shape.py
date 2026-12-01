@@ -8,7 +8,7 @@ import pandas as pd
 import pytest
 
 from opx_chain.export import CANONICAL_EXPORT_COLUMNS
-from opx_chain.schema import BOOLEAN_FIELDS, TIMESTAMP_FIELDS
+from opx_chain.schema import BOOLEAN_FIELDS, QUOTE_SIZE_FIELDS, TIMESTAMP_FIELDS
 from opx_chain.storage.serializers import get_serializer
 from opx_chain.validate import NUMERIC_FIELDS
 
@@ -51,6 +51,11 @@ def _canonical_frame(distribution: int) -> pd.DataFrame:
                     values=(pd.NA, False, True),
                 ),
                 dtype="boolean",
+            )
+        elif column in QUOTE_SIZE_FIELDS:
+            columns[column] = pd.Series(
+                _nullable_pattern(distribution=offset, values=(pd.NA, 0, 2**53 - 1)),
+                dtype="Int64",
             )
         elif column in numeric_fields:
             columns[column] = pd.Series(
@@ -122,6 +127,8 @@ def test_canonical_serializers_round_trip_production_shape_without_warnings(
     assert restored.shape == frame.shape
     for column in CANONICAL_EXPORT_COLUMNS:
         assert _logical_values(restored, column) == _logical_values(frame, column)
+    for column in QUOTE_SIZE_FIELDS:
+        pd.testing.assert_series_equal(restored[column], frame[column])
 
     for column in BOOLEAN_FIELDS:
         values_before = _logical_values(frame, column)

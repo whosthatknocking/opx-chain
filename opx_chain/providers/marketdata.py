@@ -48,6 +48,7 @@ from opx_chain.providers.base import (
     positive_int_arg,
 )
 from opx_chain.providers._dates import parse_event_date as _parse_event_date
+from opx_chain.quote_sizes import normalize_quote_sizes
 from opx_chain.runlog import get_logger, logger_name
 from opx_chain.schema import SOURCE_QUOTE_COLUMN
 from opx_chain.utils import coerce_float, finite_float_or_none, normalize_timestamp
@@ -64,6 +65,7 @@ TRANSIENT_REQUEST_EXCEPTIONS = (
 )
 _MIN_DERIVED_IV = 0.0001
 _MAX_DERIVED_IV = 5.0
+_MARKETDATA_QUOTE_SIZE_FIELDS = (("bidSize", "bid_size"), ("askSize", "ask_size"))
 
 
 @dataclass(frozen=True)
@@ -627,11 +629,16 @@ class MarketDataProvider(DataProvider):
             }
             if not payload:
                 return pd.DataFrame()
+            sizes = {field: payload.pop(field, None) for field, _ in _MARKETDATA_QUOTE_SIZE_FIELDS}
             frame = provider_payload_to_frame(
                 payload,
                 ticker=ticker_key,
                 provider=self.name,
             )
+            # Pandas inference can round integer sizes in a column containing nulls.
+            for field, values in sizes.items():
+                if isinstance(values, (list, tuple)) and len(values) == len(frame):
+                    frame[field] = pd.Series(values, index=frame.index, dtype=object)
             raw_sides = frame.get("side", pd.Series(None, index=frame.index))
             normalized_sides = raw_sides.astype("string").str.strip().str.lower()
             call_mask = normalized_sides.isin((OPTION_TYPE_CALL, "c"))
@@ -1068,6 +1075,14 @@ class MarketDataProvider(DataProvider):
             ticker=ticker,
             data_source=self.name,
         )
+        for vendor_field, canonical_field in _MARKETDATA_QUOTE_SIZE_FIELDS:
+            # Always provide both sides for whole-row refresh, including when a
+            # cached or refreshed response does not carry either vendor field.
+            raw = df.get(vendor_field)
+            result[vendor_field] = (
+                raw.astype(object) if raw is not None else np.full(len(df), None, dtype=object)
+            )
+            result[canonical_field] = normalize_quote_sizes(result[vendor_field])
         native = "underlyingPrice" in df.columns
         result[SOURCE_QUOTE_COLUMN] = [sanitize_json_payload({
             "kind": "OPTION_CHAIN_SNAPSHOT" if native else "INDEPENDENT_STOCK_SNAPSHOT",

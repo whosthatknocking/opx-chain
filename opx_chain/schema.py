@@ -1,6 +1,7 @@
 """Shared schema constants for canonical option data."""
 
 INTEGER_DATASET_FIELDS = ("days_to_expiration",)
+QUOTE_SIZE_FIELDS = ("bid_size", "ask_size")
 TIMESTAMP_FIELDS = ("option_quote_time", "underlying_price_time")
 SOURCE_QUOTE_COLUMN = "_option_quote_source"
 

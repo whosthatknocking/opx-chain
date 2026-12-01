@@ -85,11 +85,13 @@ must be incremented.
 
 Rules:
 
-- schema version is an integer, starting at `1`, defined as `SCHEMA_VERSION` in `opx_chain/__init__.py`
-- it is written into every `DatasetRecord` at write time
+- new option-chain writes require `opx_chain.SCHEMA_VERSION` (currently 3)
+- schema 3 appends nullable `bid_size` and `ask_size`; exact readback must
+  preserve their integer counts and nulls without floating-point comparison
 - the viewer and downstream consumers use it to detect schema drift between datasets
-- backward-compatibility is not guaranteed across schema versions; consumers should
-  re-fetch or re-export when versions differ
+- validated reads and producer bundles accept versions in
+  `opx_chain.SUPPORTED_OPTION_CHAIN_SCHEMA_VERSIONS` (2 and 3); retained v2
+  keeps its original artifact schema and identity without adding size columns
 
 ## 4. Config-Driven Enable/Disable
 

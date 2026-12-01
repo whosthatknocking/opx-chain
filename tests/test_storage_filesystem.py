@@ -1132,7 +1132,8 @@ def test_write_dataset_parquet_is_readable(tmp_path: Path):
     )
 
     result = pd.read_parquet(record.location)
-    assert list(result.columns) == list(df.columns)
+    assert list(result.columns) == [*df.columns, "bid_size", "ask_size"]
+    assert result[["bid_size", "ask_size"]].isna().all().all()
     assert len(result) == len(df)
 
 

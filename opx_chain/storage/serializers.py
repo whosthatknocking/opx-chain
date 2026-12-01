@@ -8,6 +8,8 @@ from typing import Protocol
 
 import pandas as pd
 
+from opx_chain import SCHEMA_VERSION
+from opx_chain.quote_sizes import CSV_QUOTE_SIZE_CONVERTERS, decode_csv_quote_sizes
 from opx_chain.storage.atomic import atomic_write_bytes
 
 
@@ -18,7 +20,10 @@ class DatasetSerializer(Protocol):  # pylint: disable=too-few-public-methods
 
     def serialize_bytes(self, df: pd.DataFrame) -> bytes: ...  # pylint: disable=missing-function-docstring
 
-    def deserialize_bytes(self, content: bytes) -> pd.DataFrame: ...  # pylint: disable=missing-function-docstring
+    def deserialize_bytes(
+        self, content: bytes, *, schema_version: int = SCHEMA_VERSION
+    ) -> pd.DataFrame:
+        """Read bytes using the declared option-chain row version."""
 
     def serialize(self, df: pd.DataFrame, path: str) -> int: ...  # pylint: disable=missing-function-docstring
 
@@ -38,9 +43,15 @@ class CsvSerializer:  # pylint: disable=too-few-public-methods
         atomic_write_bytes(Path(path), content)
         return len(content)
 
-    def deserialize_bytes(self, content: bytes) -> pd.DataFrame:
+    def deserialize_bytes(
+        self, content: bytes, *, schema_version: int = SCHEMA_VERSION
+    ) -> pd.DataFrame:
         """Read one caller-owned DataFrame from CSV bytes."""
-        return pd.read_csv(BytesIO(content), low_memory=False)
+        if schema_version == 2:
+            return pd.read_csv(BytesIO(content), low_memory=False)
+        return decode_csv_quote_sizes(pd.read_csv(
+            BytesIO(content), low_memory=False, converters=CSV_QUOTE_SIZE_CONVERTERS,
+        ))
 
 
 class ParquetSerializer:  # pylint: disable=too-few-public-methods
@@ -63,8 +74,11 @@ class ParquetSerializer:  # pylint: disable=too-few-public-methods
         atomic_write_bytes(Path(path), content)
         return len(content)
 
-    def deserialize_bytes(self, content: bytes) -> pd.DataFrame:
+    def deserialize_bytes(
+        self, content: bytes, *, schema_version: int = SCHEMA_VERSION
+    ) -> pd.DataFrame:
         """Read one caller-owned DataFrame from Parquet bytes."""
+        del schema_version  # The Parquet artifact carries its own physical types.
         return pd.read_parquet(BytesIO(content), engine="pyarrow")
 
 

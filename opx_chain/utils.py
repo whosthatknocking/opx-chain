@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 
 from opx_chain.coerce import coerce_bool_or_default
+from opx_chain.quote_sizes import CSV_QUOTE_SIZE_CONVERTERS, decode_csv_quote_sizes
 from opx_chain.schema import BOOLEAN_FIELDS, INTEGER_DATASET_FIELDS, TIMESTAMP_FIELDS
 
 
@@ -77,16 +78,14 @@ def read_dataset_file(
         return _normalize_dataset_dtypes(
             pd.read_parquet(resolved_path, columns=parquet_columns)
         )
-    if requested_columns is None:
-        return _normalize_dataset_dtypes(pd.read_csv(resolved_path, low_memory=False))
-    requested_set = set(requested_columns)
-    return _normalize_dataset_dtypes(
-        pd.read_csv(
-            resolved_path,
-            low_memory=False,
-            usecols=lambda column: column in requested_set,
-        )
+    requested_set = None if requested_columns is None else set(requested_columns)
+    frame = pd.read_csv(
+        resolved_path,
+        low_memory=False,
+        converters=CSV_QUOTE_SIZE_CONVERTERS,
+        usecols=None if requested_set is None else lambda column: column in requested_set,
     )
+    return _normalize_dataset_dtypes(decode_csv_quote_sizes(frame))
 
 
 def coerce_float(value):
