@@ -20,12 +20,29 @@ from opx_chain import SCHEMA_VERSION, fetch
 from opx_chain.config import set_runtime_config_override
 from opx_chain.export import prepare_export_frame
 from opx_chain.providers.base import DataProvider, ProviderAuthenticationError, ProviderQuotaError
-from opx_chain.providers.marketdata import CALLER_USER_AGENT, MarketDataProvider
+from opx_chain.providers.marketdata import (
+    CALLER_USER_AGENT, MarketDataProvider, _timestamp_conversion_for_batch,
+)
 from opx_chain.quote_quarantine import quarantine_unusable_quotes
 from opx_chain.runlog import logger_name
 from opx_chain.storage.cache import FilesystemCache
 from opx_chain.storage.filesystem import FilesystemBackend
 from opx_chain.storage.models import DatasetWrite, RunContext, RunSummary
+
+
+def test_batch_timestamp_cache_only_reuses_numeric_wire_values():
+    """Keep numeric types distinct and leave relative text to the parser."""
+    calls = []
+
+    def convert(value):
+        calls.append((type(value), value))
+        return len(calls)
+
+    parse = _timestamp_conversion_for_batch(convert)
+    assert [parse(value) for value in (100, 100.0, 100, 100.0, "now", "now")] == [
+        1, 2, 1, 2, 3, 4,
+    ]
+    assert _timestamp_conversion_for_batch(convert)(100) == 5
 
 
 def make_chain_result():

@@ -235,3 +235,17 @@ respond to these new requests or establish billed savings.
 Focused offline tests also exercised publication and validated reload for
 both screening settings, the IV history write, warm-cache isolation, and
 terminal provider errors and retries.
+
+### Regular-session performance
+
+Six paired INTC and UBER acquisitions on December 2, 2026 matched candidate
+contract identities and retained the out-of-window INTC contract. After
+reusing numeric timestamp conversions within each batch, bounded fetch used
+5,646 credits compared with 8,421 for full fetch. The paired median
+end-to-end slowdown was 0.25 seconds. The bounded chain request itself was
+0.18 seconds faster at the paired median. The INTC exact-quote lookup added
+a separate request with a median duration of 0.55 seconds.
+
+The paired live responses carried different quote timestamps, so they did
+not establish same-observation quote-value parity. The current latency gate
+also remains unmet. Keep bounded fetch off by default.

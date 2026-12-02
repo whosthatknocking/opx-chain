@@ -7,6 +7,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 import math
 import time
 from typing import Any
@@ -163,9 +164,23 @@ def _count_payload_rows(payload: Any) -> int:
     return 0
 
 
+def _timestamp_conversion_for_batch(convert):
+    """Reuse conversions for repeated numeric wire timestamps within one batch."""
+    cached = lru_cache(maxsize=256, typed=True)(convert)
+
+    def convert_value(value):
+        # Text such as "now" can be time-dependent. Leave it and other values
+        # to the original parser.
+        if type(value) in (int, float):  # pylint: disable=unidiomatic-typecheck
+            return cached(value)
+        return convert(value)
+
+    return convert_value
+
+
 def _normalize_marketdata_expiration_series(series: pd.Series) -> pd.Series:
     """Normalize Market Data expiration values into YYYY-MM-DD strings."""
-    return series.map(_parse_event_date).map(
+    return series.map(_timestamp_conversion_for_batch(_parse_event_date)).map(
         lambda value: value.isoformat() if value is not None else np.nan
     )
 
@@ -794,7 +809,11 @@ class MarketDataProvider(DataProvider):  # pylint: disable=too-many-instance-att
         self, ticker, scope, mode, bounded, planned,
     ) -> pd.DataFrame:
         """Acquire only exact held series from a compatible observation."""
-        newest = bounded["updated"].map(normalize_timestamp).max() if "updated" in bounded else None
+        newest = None
+        if "updated" in bounded:
+            newest = bounded["updated"].map(
+                _timestamp_conversion_for_batch(normalize_timestamp)
+            ).max()
         if not quote_matches_session(newest, utc_now_timestamp(), scope.market_date, mode.value):
             raise ScopeUnavailable("bounded_quote_delivery_unverified")
         exact_frames = []
@@ -1262,9 +1281,10 @@ class MarketDataProvider(DataProvider):  # pylint: disable=too-many-instance-att
                 "underlyingPrice": "underlying_price",
             }
         )
+        parse_quote_time = _timestamp_conversion_for_batch(normalize_timestamp)
         if "updated" in df.columns:
             normalized["option_quote_time"] = normalized["option_quote_time"].map(
-                normalize_timestamp
+                parse_quote_time
             )
         if "underlyingPrice" in df.columns:
             # The chain's stock price belongs to this option snapshot, not the
@@ -1292,10 +1312,10 @@ class MarketDataProvider(DataProvider):  # pylint: disable=too-many-instance-att
             "contract_symbol": row.get("optionSymbol", row.get("contract_symbol")),
             "underlying_price": row.get("underlyingPrice") if native
                 else row.get("underlying_price", underlying_price),
-            "underlying_price_time": normalize_timestamp(
+            "underlying_price_time": parse_quote_time(
                 row.get("updated", row.get("option_quote_time"))) if native
                 else row.get("underlying_price_time"),
-            "option_quote_time": normalize_timestamp(
+            "option_quote_time": parse_quote_time(
                 row.get("updated", row.get("option_quote_time"))),
             "bid": row.get("bid"), "ask": row.get("ask"),
             "provider_intrinsic_value": row.get("intrinsicValue"),
