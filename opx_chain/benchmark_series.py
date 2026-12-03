@@ -528,7 +528,8 @@ def acquire_daily_series(request: DailySeriesRequest) -> DailySeriesResult:
         state = _state(state_path)
         # Old-date replay can only use evidence actually received by that cutoff.
         live = 0 <= (utc_now() - request.acquisition_started_at).total_seconds() <= 10
-        cutoff = utc_now() if live else request.acquisition_started_at
+        cutoff = (utc_now() if live and request.fetch_mode != "reuse_only"
+                  else request.acquisition_started_at)
         fallback = _cached(root, state, request, cutoff, deadline, origins)
         target = request.target_session or request.latest_allowed_session
         if (request.fetch_mode != "fetch_latest" and fallback

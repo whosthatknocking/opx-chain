@@ -136,6 +136,18 @@ def test_current_auto_and_retained_only_do_not_refresh(request_series, monkeypat
     assert (root / "state.json").read_bytes() == before
 
 
+def test_recent_retained_only_read_excludes_receipts_after_its_cutoff(request_series, monkeypatch):
+    request = replace(request_series, series_id="VIX9D", provider_id="cboe_vix_curve")
+    old, _ = seed(request, receipt=NOW - timedelta(seconds=3))
+    new, root = seed(request, receipt=NOW - timedelta(seconds=1))
+    atomic_write_bytes(root / "state.json", b._encode({
+        "versions": [new.source_snapshot_id, old.source_snapshot_id],
+        "last_attempt_at": None, "lease_until": 0}))
+    monkeypatch.setattr(b, "_fetch", lambda *_: pytest.fail("recent replay fetched"))
+    request = replace(request, acquisition_started_at=NOW - timedelta(seconds=2))
+    assert b.acquire_daily_series(request).snapshot == old
+
+
 def test_fetch_latest_refreshes_current_cache_keeps_versions(request_series, monkeypatch):
     old, root = seed(request_series)
     calls = []

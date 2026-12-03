@@ -101,3 +101,17 @@ and keep the provider-specific parsing and receipt rules separate.
 The shared worker context owns start, deadline, kill, join and close. Both
 normalizers keep their own validated outputs and error mapping. The 120
 focused Cboe, benchmark and OFR cases pass after the consolidation.
+
+## Retained-only reads at recent cutoffs
+
+Status: closed.
+
+At a cutoff two seconds before wall time, a retained-only replay could see a
+receipt from one second after its cutoff because the producer classified the
+request as live by age alone. The Strategy seal then rejected the combined
+supplemental result, losing compatible evidence from the other source. A
+retained-only read must always use the request cutoff, however recent it is.
+
+The producer now selects only receipts available by that cutoff. A
+two-receipt fixture pins selection of the earlier snapshot and forbids any
+provider read. All 121 focused benchmark, Cboe and OFR checks passed.
