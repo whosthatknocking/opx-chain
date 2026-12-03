@@ -75,6 +75,10 @@ def test_default_denied_and_reuse_only_are_read_only(request_series, monkeypatch
     ("SPY", "yfinance", "UNSUPPORTED_BASIS", None),
     ("SPY", "massive", "UNSUPPORTED_PROVIDER", None),
     ("VIX_SPOT", "cboe_daily_vix", None, b.CBOE_VIX_URL),
+    ("VIX9D", "cboe_vix_curve", None, b.CBOE_VIX9D_URL),
+    ("VIX3M", "cboe_vix_curve", None, b.CBOE_VIX3M_URL),
+    ("VIX9D", "cboe_daily_vix", "UNSUPPORTED_PROVIDER", None),
+    ("VIX_SPOT", "cboe_vix_curve", "UNSUPPORTED_PROVIDER", None),
     ("VIX_SPOT", "yfinance", "UNSUPPORTED_PROVIDER", None),
     ("VXX", "cboe_daily_vix", "UNSUPPORTED_PROVIDER", None),
 ])
@@ -88,6 +92,36 @@ def test_public_capabilities_are_pure(monkeypatch, series, provider, error, url)
     assert capability.fetch_modes == (b.DAILY_SERIES_FETCH_MODES if error is None else ())
     import opx_chain
     assert opx_chain.daily_series_capability(series, provider) == capability
+
+
+@pytest.mark.parametrize(("series", "url"), [
+    ("VIX9D", b.CBOE_VIX9D_URL), ("VIX3M", b.CBOE_VIX3M_URL),
+])
+def test_curve_source_binds_transport_permission_and_cache(
+        request_series, monkeypatch, series, url):
+    calls = []
+    csv = (b"DATE,OPEN,HIGH,LOW,CLOSE\n10/30/2026,18,20,17,19\n"
+           b"11/02/2026,20,21,18,20\n")
+
+    def download(source_url, *, deadline_monotonic):
+        assert deadline_monotonic > time.monotonic()
+        calls.append(source_url)
+        return csv
+
+    monkeypatch.setattr(sources, "bounded_download", download)
+    monkeypatch.setattr(b, "_fetch", lambda request, _: sources.load_benchmark_rows(request))
+    reading = approved(replace(request_series, series_id=series, provider_id="cboe_vix_curve"))
+    mismatch = replace(reading, network_scope=approved(request_series).network_scope)
+    assert b.acquire_daily_series(mismatch).refresh_status == "NOT_PERMITTED"
+    result = b.acquire_daily_series(reading)
+    assert result.refresh_status == "SUCCEEDED"
+    assert result.snapshot.source_url == url
+    assert [(row.session_date, row.close) for row in result.snapshot.observations] == [
+        (date(2026, 10, 30), 19)]
+    retained = b.acquire_daily_series(replace(reading, fetch_mode="reuse_only"))
+    assert retained.snapshot == result.snapshot
+    assert b.acquire_daily_series(request_series).snapshot is None
+    assert calls == [url]
 
 
 @pytest.mark.parametrize("mode", ["reuse_only", "reuse_or_fetch"])
@@ -479,6 +513,18 @@ def test_crossprocess_singleflight_rechecks_public_cache(request_series, mode):
     assert sorted(r[0] for r in results) == ["REUSED", "SUCCEEDED"]
     assert results[0][2] == results[1][2]
     assert (request.cache_dir / "counter.txt").read_text() == "1"
+
+
+def test_later_started_peer_lease_can_still_publish_for_waiter(request_series, monkeypatch):
+    request = replace(approved(request_series), deadline_monotonic=105)
+    root = request.cache_dir / b._hash(b._identity(request))
+    atomic_write_bytes(root / "state.json", b._encode({
+        "versions": [], "last_attempt_at": NOW.isoformat(), "lease_until": 105.2}))
+    ticks = iter((100.0,))
+    monkeypatch.setattr(b.time, "monotonic", lambda: next(ticks, 100.5))
+    monkeypatch.setattr(b.time, "sleep", lambda _: seed(request))
+    monkeypatch.setattr(b, "_fetch", lambda *_: pytest.fail("peer lease must coalesce"))
+    assert b.acquire_daily_series(request).refresh_status == "REUSED"
 
 
 def test_expired_owner_lease_does_not_reset_attempt_throttle(request_series, monkeypatch):

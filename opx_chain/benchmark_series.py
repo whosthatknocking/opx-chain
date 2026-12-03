@@ -6,6 +6,7 @@ Provider work runs in a disposable process, never a non-cancellable thread.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timezone
 import hashlib
@@ -30,6 +31,13 @@ MAX_REQUEST_SECONDS = 5.0
 MAX_CACHE_VERSIONS = 16
 ADAPTER_REVISION = "daily-benchmark-v1"
 CBOE_VIX_URL = "https://cdn-api.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv"
+CBOE_VIX9D_URL = "https://cdn-api.cboe.com/api/global/us_indices/daily_prices/VIX9D_History.csv"
+CBOE_VIX3M_URL = "https://cdn-api.cboe.com/api/global/us_indices/daily_prices/VIX3M_History.csv"
+_CBOE_SERIES = {
+    ("VIX_SPOT", "cboe_daily_vix"): CBOE_VIX_URL,
+    ("VIX9D", "cboe_vix_curve"): CBOE_VIX9D_URL,
+    ("VIX3M", "cboe_vix_curve"): CBOE_VIX3M_URL,
+}
 MARKETDATA_SPY_URL = "https://api.marketdata.app/v1/stocks/candles/D/SPY/"
 DAILY_SERIES_FETCH_MODES = ("reuse_only", "reuse_or_fetch", "fetch_latest")
 
@@ -173,10 +181,11 @@ def daily_series_capability(series_id: str, provider_id: str) -> DailySeriesCapa
             url, error = MARKETDATA_SPY_URL, None
         elif provider_id == "yfinance":
             error = "UNSUPPORTED_BASIS"
-    elif series_id == "VIX_SPOT":
+    elif series_id in ("VIX_SPOT", "VIX9D", "VIX3M"):
         basis, unit = "INDEX_CLOSE", "VOLATILITY_POINTS"
-        if provider_id == "cboe_daily_vix":
-            url, error = CBOE_VIX_URL, None
+        url = _CBOE_SERIES.get((series_id, provider_id))
+        if url is not None:
+            error = None
     modes = DAILY_SERIES_FETCH_MODES if error is None else ()
     return DailySeriesCapability(series_id, provider_id, basis, unit, url, error, modes)
 
@@ -302,7 +311,7 @@ def _normalize(request, rows, fetched_at, previous=None):
         if day not in schedule:
             # Cboe also publishes on some XNYS holidays. Its wider calendar
             # must not invalidate closes belonging to the caller's sessions.
-            if (request.series_id, request.provider_id) == ("VIX_SPOT", "cboe_daily_vix"):
+            if (request.series_id, request.provider_id) in _CBOE_SERIES:
                 continue
             raise BenchmarkSeriesError("INVALID_SOURCE")
         # A valid daily file may contain a close newer than this request's cutoff.
@@ -444,20 +453,36 @@ def _worker(request, output):
     atomic_write_bytes(Path(output), raw)
 
 
+@contextmanager
+def _bounded_provider_worker(process, deadline):
+    """Wait only for the caller's remaining budget and always release the worker."""
+    if time.monotonic() >= deadline:
+        process.close()
+        raise BenchmarkSeriesError("DEADLINE_EXCEEDED")
+    try:
+        process.start()
+        process.join(max(0.0, deadline - time.monotonic()))
+        if process.is_alive() or time.monotonic() >= deadline:
+            raise BenchmarkSeriesError("DEADLINE_EXCEEDED")
+        if process.exitcode != 0:
+            raise BenchmarkSeriesError("SOURCE_ERROR")
+        yield
+    finally:
+        if process.pid is not None:
+            if process.is_alive():
+                process.kill()
+            process.join()
+        process.close()
+
+
 def _fetch(request, deadline):
     # Spawn avoids inherited provider sessions, locks and account/portfolio state.
     context = multiprocessing.get_context("spawn")
-    if time.monotonic() >= deadline:
-        raise BenchmarkSeriesError("DEADLINE_EXCEEDED")
     with tempfile.TemporaryDirectory(prefix="opx-benchmark-") as directory:
         output = Path(directory) / "result.json"
         process = context.Process(target=_worker, args=(request, str(output)), daemon=True)
-        try:
-            process.start()
-            process.join(max(0.0, deadline - time.monotonic()))
-            if process.is_alive() or time.monotonic() >= deadline:
-                raise BenchmarkSeriesError("DEADLINE_EXCEEDED")
-            if process.exitcode != 0 or not output.exists():
+        with _bounded_provider_worker(process, deadline):
+            if not output.exists():
                 raise BenchmarkSeriesError("SOURCE_ERROR")
             with output.open("rb") as handle:
                 raw = handle.read(MAX_NORMALIZED_BYTES + 1)
@@ -467,12 +492,6 @@ def _fetch(request, deadline):
             if "error_code" in data:
                 raise BenchmarkSeriesError(data["error_code"])
             return data["rows"]
-        finally:
-            if process.pid is not None:
-                if process.is_alive():
-                    process.kill()
-                process.join()
-                process.close()
 
 
 def _result(snapshot, status, error=None, attempt=None, origin=None):
@@ -538,7 +557,8 @@ def acquire_daily_series(request: DailySeriesRequest) -> DailySeriesResult:
                     return finish(fallback, "FAILED", "DEADLINE_EXCEEDED", attempt)
                 # A durable lease prevents duplicate requests across processes;
                 # expiry and attempt time survive a dead owner independently.
-                if time.monotonic() < state["lease_until"] <= started + MAX_REQUEST_SECONDS:
+                now = time.monotonic()
+                if now < state["lease_until"] <= now + MAX_REQUEST_SECONDS:
                     pass
                 else:
                     attempt = (datetime.fromisoformat(state["last_attempt_at"])
@@ -605,5 +625,5 @@ __all__ = [
     "DailySeriesRequest", "DailyObservation", "DailySeriesSnapshot", "DailySeriesResult",
     "RetainedFrom", "BenchmarkSeriesError", "acquire_daily_series",
     "DailySeriesCapability", "daily_series_capability", "DAILY_SERIES_FETCH_MODES",
-    "CBOE_VIX_URL", "MARKETDATA_SPY_URL",
+    "CBOE_VIX_URL", "CBOE_VIX9D_URL", "CBOE_VIX3M_URL", "MARKETDATA_SPY_URL",
 ]

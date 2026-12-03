@@ -1624,6 +1624,14 @@ this API. No additional subscription, background job or UI fetch is added.
 |---|---|---|---|---|
 | `SPY` | `marketdata` | `SPLIT_ADJUSTED_PRICE` | `USD` | `MARKETDATA_SPY_URL` |
 | `VIX_SPOT` | `cboe_daily_vix` | `INDEX_CLOSE` | `VOLATILITY_POINTS` | `CBOE_VIX_URL` |
+| `VIX9D` | `cboe_vix_curve` | `INDEX_CLOSE` | `VOLATILITY_POINTS` | `CBOE_VIX9D_URL` |
+| `VIX3M` | `cboe_vix_curve` | `INDEX_CLOSE` | `VOLATILITY_POINTS` | `CBOE_VIX3M_URL` |
+
+The two curve observations are separate daily index series, not futures,
+and require independently matching source approval and cache identity. The
+API does not synthesize a spread or align different observation sessions.
+The [OFR Credit and Funding interface](OFR_CREDIT_FUNDING.md) is a separate
+publication-series contract and does not use the equity session calendar.
 
 SPY uses the existing Market Data daily-candle provider endpoint through the
 additive `DataProvider.load_benchmark_price_history(request)` capability.
@@ -1672,7 +1680,7 @@ finite and positive. Identical duplicates deduplicate; conflicting duplicates,
 invalid calendar dates and nonfinite values reject the source. Missing sessions
 are retained as gaps, never forward-filled. Consecutive-history calculations,
 freshness classification and all strategy policy remain consumer-owned.
-For the exact `VIX_SPOT/cboe_daily_vix` source, observations on dates outside
+For the three exact Cboe sources in the table, observations on dates outside
 the caller's calendar are excluded: Cboe publishes on some XNYS holidays.
 No close time is inferred for excluded dates. Malformed dates/values,
 conflicting duplicates and future dates remain invalid, and SPY retains strict

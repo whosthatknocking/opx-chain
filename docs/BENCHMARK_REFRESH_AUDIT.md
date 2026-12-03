@@ -74,3 +74,30 @@ the independently verified retained SPY source, the downstream aggregate is
 READY, HIGH stress, DETERIORATING direction for session 2026-11-05. This is
 captured-input verification, not a claim that a historical run was backfilled.
 The normal commit gate runs the full offline suite and tracked-source lint.
+
+## Concurrent lease bounds
+
+Status: closed.
+
+The existing cross-process Auto regression returned THROTTLED instead of
+coalescing a valid peer fetch. The lease upper bound was anchored at the
+waiter's start: if the waiter starts first but another process acquires the
+lock first, the latter's valid five-second lease can end after the waiter's
+start plus five seconds. Validate the peer lease relative to the current
+monotonic clock, while keeping the waiter's own deadline immutable.
+
+The waiter now compares the lease with the current monotonic clock and still
+exits at its original deadline. The deterministic test gives the peer a
+slightly later expiry, publishes while the waiter sleeps, and requires REUSED
+without a second fetch. All 83 focused benchmark cases pass offline.
+
+## Isolated provider worker lifetime
+
+The combined pre-commit gate found duplicated deadline and process cleanup
+logic in the OFR and benchmark adapters. Both must stop provider work when
+the caller's budget expires. Share the worker lifetime helper within Chain
+and keep the provider-specific parsing and receipt rules separate.
+
+The shared worker context owns start, deadline, kill, join and close. Both
+normalizers keep their own validated outputs and error mapping. The 120
+focused Cboe, benchmark and OFR cases pass after the consolidation.

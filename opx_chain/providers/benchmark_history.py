@@ -20,8 +20,8 @@ import httpx
 
 from opx_chain.json_utils import loads_strict_json
 from opx_chain.benchmark_series import (
-    BenchmarkSeriesError, CBOE_VIX_URL, MARKETDATA_SPY_URL, MAX_SOURCE_BYTES,
-    _network_permitted, _source,
+    BenchmarkSeriesError, MARKETDATA_SPY_URL, MAX_SOURCE_BYTES,
+    _CBOE_SERIES, _network_permitted, _source,
 )
 
 
@@ -177,11 +177,12 @@ def load_marketdata_spy(request):
 
 def load_benchmark_rows(request):
     """Dispatch exact identities; never fall back to another provider or symbol."""
-    if not _network_permitted(request, _source(request)):
+    source_url = _source(request)
+    if not _network_permitted(request, source_url):
         raise BenchmarkSeriesError("SOURCE_NOT_APPROVED")
-    if request.series_id == "VIX_SPOT" and request.provider_id == "cboe_daily_vix":
+    if (request.series_id, request.provider_id) in _CBOE_SERIES:
         return parse_cboe_vix(bounded_download(
-            CBOE_VIX_URL, deadline_monotonic=request.deadline_monotonic))
+            source_url, deadline_monotonic=request.deadline_monotonic))
     if request.series_id == "SPY" and request.provider_id == "marketdata":
         from opx_chain.providers import (  # pylint: disable=import-outside-toplevel
             get_data_provider_by_name,
