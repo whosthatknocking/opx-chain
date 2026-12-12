@@ -842,7 +842,10 @@ All seven steps are complete and shipped.
 - wired in `fetch.py` at the fetch-orchestration level; caches snapshot, chain,
   and events responses with configurable TTLs
 - price context uses the separate durable `price-history.db` daily-bar store;
-  `price_context_ttl` controls reconciliation attempts, not artifact retention
+  `price_context_ttl` controls reconciliation attempts, not artifact retention.
+  Completed-bar consumers use the original per-row `fetched_at`, bounded by
+  the market close and the read clock. Raw range and portable export reads
+  keep the original input evidence.
 - IV history uses the separate durable `iv-history.db` aggregate store. Each
   successful storage-backed option-chain fetch automatically ingests the just-
   written dataset after run finalization; operators can also replay retained

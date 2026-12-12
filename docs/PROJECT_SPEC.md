@@ -313,7 +313,7 @@ Field-mapping rules already implemented for Market Data include:
 - `underlying -> underlying_symbol`
 - Each option row's `underlyingPrice -> underlying_price` and `updated -> underlying_price_time` preserve the stock/option snapshot pair. Row prices, not the independent ticker snapshot, drive pricing metrics, derived Greeks and strike-distance filters. The independent stock quote remains a fallback only when the chain has no native stock-price field; its actual timestamp remains distinct. Invalid native prices never fall back silently.
 - Normal fetch publication always saves bounded native/canonical valuation evidence, regardless of debug dumping. Its versioned receipt binds retained-row observations to the exact dataset and frozen positions snapshot; failed receipt writes prevent primary publication. See `EXTERNAL_INTERFACE_SPEC.md` for the offline replay contract. Strategy quantities, event authority, assessment clock and policy remain downstream-owned.
-- optional daily price context uses `stocks.candles/{resolution}/{symbol}/` via the official SDK with `resolution="D"`, `countback=price_context.lookback_days`, and split adjustment enabled; yfinance uses a buffered calendar-day request to satisfy the same trading-bar lookback contract; the artifact also derives deterministic RSI/EMA technical fields while leaving all strategy interpretation to downstream consumers
+- optional daily price context uses `stocks.candles/{resolution}/{symbol}/` via the official SDK with `resolution="D"`, a reconciliation-sized `countback`, and split adjustment enabled; yfinance uses a buffered calendar-day request to satisfy the same trading-bar lookback contract; the artifact also derives deterministic RSI/EMA technical fields while leaving all strategy interpretation to downstream consumers
 - `last -> last_trade_price` for the option contract itself; `underlyingPrice` is not used for `last_trade_price`
 - `updated -> option_quote_time` for option rows. Native paired rows leave `underlying_day_change_pct` blank because the separate stock quote's daily change is not from that snapshot. Missing native timestamps remain missing. Quote refresh replaces the price and timestamp together; export retains both canonical fields.
 - `bid`, `ask`, `last`, `openInterest`, `volume`, `iv`, and greeks map directly into canonical fields
@@ -330,7 +330,11 @@ run alongside an option-chain fetch or independently through
 chain run and reconciles daily OHLCV bars into the durable local
 `price-history.db` store before deriving the JSON artifact. New tickers backfill
 the configured lookback; existing tickers fetch only required backfill or recent
-tail data after the price-context TTL expires. It does not alter the canonical
+tail data under the price-context TTL. Reconciliation uses completed NYSE
+sessions and retains the original bar receipts. A close invalidates any
+pre-close sync's TTL for that session. A forming bar can consume a provider
+response row, so reconciliation asks for one extra row when the session is
+open. It does not alter the canonical
 option-chain CSV schema; consumers join the versioned JSON artifact by ticker
 when they need row-level price context.
 

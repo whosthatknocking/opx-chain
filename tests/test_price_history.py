@@ -20,7 +20,9 @@ from opx_chain.storage.history_snapshot import HistorySnapshotWindow
 
 
 def _history(end: str = "2026-03-20", periods: int = 20) -> pd.DataFrame:
-    dates = pd.bdate_range(end=end, periods=periods)
+    # The March windows include Washington's Birthday and the November windows include Thanksgiving.
+    days = pd.bdate_range(end=end, periods=periods + 1)
+    dates = days[~days.isin(pd.to_datetime(["2026-02-16", "2026-11-26"]))][-periods:]
     closes = [100.0 + index * 0.1 for index in range(periods)]
     return pd.DataFrame(
         {

@@ -559,7 +559,10 @@ The local history store lives at `price-history.db` under the opx-chain data
 directory, or under `[storage].dir` when that base directory is configured. New
 tickers fetch the configured lookback. Existing tickers reuse stored historical
 bars and fetch only required backfill or recent tail data after
-`storage.price_context_ttl` expires.
+`storage.price_context_ttl` expires. Before the regular or scheduled early
+close, Price Context uses completed daily sessions through the previous
+trading day. When a new session closes, an earlier provisional observation is
+ineligible and reconciliation checks for an updated closing bar.
 
 Durable implied-volatility history for volatility advisory features lives in
 `iv-history.db` under the same base directory. Successful storage-backed

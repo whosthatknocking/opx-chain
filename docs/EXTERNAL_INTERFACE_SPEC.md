@@ -218,6 +218,15 @@ price-history store validates direct provider, ticker, date, lookback,
 sync-status, row-count, and fetch-timestamp inputs at the public boundary and
 raises `ValueError` for malformed direct calls.
 
+`PriceHistoryStore.load_recent_completed_bars(provider=..., ticker=...,
+lookback_days=..., end_date=..., received_by=...)` returns completed regular
+NYSE daily bars in ascending session order up to the supplied receipt cutoff.
+The existing `load_recent_bars(...)` signature uses the current read clock
+for the same policy. A row is eligible when its original store receipt falls between
+its session close and that instant, inclusive. The read continues past
+ineligible rows to populate the requested window. Raw range reads and
+portable capture preserve their existing evidence contracts.
+
 ### 2.3 `opx-iv-history-backfill`
 
 `opx-iv-history-backfill` is the stable operational command for building
@@ -1072,7 +1081,17 @@ the runs directory, with timestamped copies named
 `price_context_YYYYMMDD_HHMMSS.json`.
 It is derived from the local daily-bar history store (`price-history.db`) after
 incremental reconciliation with the active provider; old stored bars are reused
-and only missing/backfill/tail history is fetched.
+and only missing/backfill/tail history is fetched. The newest eligible input is
+the latest completed regular NYSE session at the start of reconciliation.
+Receipt times for stored bars must reach their own session close. This applies
+to regular 4 p.m. Eastern closes and scheduled 1 p.m. Eastern closes on July 3,
+the day after Thanksgiving, and December 24 when the exchange trades on that
+date. Full holidays and weekends use the preceding session. A request started
+before a close cannot make that day's bar eligible by finishing later.
+A pre-close sync does not delay the completed-session refresh after close.
+When the provider omits that closing bar, the artifact retains the prior valid
+bar and its own as-of date. The top-level `fetched_at` records artifact
+assembly.
 
 ```json
 {

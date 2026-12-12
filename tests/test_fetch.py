@@ -11,6 +11,7 @@ import pytest
 
 from conftest import make_runtime_config
 from opx_chain import fetch
+from opx_chain._market_sessions import market_session_close
 from opx_chain.fetch import append_ticker_event_fields
 from opx_chain.integrity import (
     OPTION_CHAIN_ROW_SCOPE_SCHEMA_VERSION, OptionChainDataIntegrityError,
@@ -567,7 +568,11 @@ def test_fetch_ticker_price_context_uses_price_history_store(monkeypatch, tmp_pa
 
         def load_price_history(self, ticker, *, lookback_days):
             self.history_calls += 1
-            return super().load_price_history(ticker, lookback_days=lookback_days)
+            history = super().load_price_history(ticker, lookback_days=lookback_days + 30)
+            actual_sessions = history["Date"].map(
+                lambda day: market_session_close(day.date()) is not None
+            )
+            return history.loc[actual_sessions].tail(lookback_days)
 
     provider = CountingProvider()
     config = make_runtime_config(
