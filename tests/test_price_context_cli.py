@@ -1,5 +1,6 @@
 """Standalone price-context CLI tests."""
 
+from datetime import date, datetime, timezone
 import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -238,6 +239,46 @@ def test_price_context_artifact_reuses_timestamp_for_filename_and_payload(
     assert output_path.name == "price_context_20260509_055959.json"
     assert payload["fetched_at"] == "2026-05-09T05:59:59Z"
     assert latest_payload["fetched_at"] == "2026-05-09T05:59:59Z"
+
+
+def test_standalone_context_does_not_republish_a_preclose_stored_bar(tmp_path, monkeypatch):
+    """Exercise the real artifact writer and realized-volatility history source."""
+    from opx_chain import fetcher, price_history  # pylint: disable=import-outside-toplevel
+
+    now = datetime(2026, 12, 11, 21, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(price_history, "utc_now", lambda: now)
+    config = make_runtime_config(
+        today=date(2026, 12, 11), storage_dir=tmp_path, price_context_lookback_days=2,
+    )
+    provider = StubProvider()
+    # Model existing pre-close evidence followed by a price refresh that
+    # still returns no completed bar for that day.
+    closes = [97.0, 98.0, 160.0]
+    history = pd.DataFrame({
+        "date": ["2026-12-09", "2026-12-10", "2026-12-11"],
+        "open": closes, "high": closes, "low": closes, "close": closes,
+        "volume": [1000] * 3,
+    })
+    store = price_history.get_price_history_store(config)
+    try:
+        store.upsert_bars(
+            provider=provider.name, ticker="AAA", history=history,
+            fetched_at=datetime(2026, 12, 11, 18, 50, tzinfo=timezone.utc),
+        )
+        eligible = store.load_recent_bars(
+            provider=provider.name, ticker="AAA", lookback_days=2, end_date=config.today,
+        )
+        assert eligible["close"].tolist() == [97.0, 98.0]
+    finally:
+        store.close()
+    monkeypatch.setattr(fetcher, "get_data_provider", lambda: provider)
+    monkeypatch.setattr(provider, "load_price_history", lambda *_args, **_kwargs: history.iloc[:2])
+    path = fetcher._run_price_context_fetch(config, ("AAA",), logger=None)  # pylint: disable=protected-access
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    record = payload["records"][0]
+    assert record["price_context_as_of"] == "2026-12-10"
+    assert record["20d_high"] == 98.0
+    assert record["price_context_staleness_status"] == "FRESH"
 
 
 def test_price_context_only_conflicts_with_disable_flag():

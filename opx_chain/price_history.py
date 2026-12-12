@@ -15,12 +15,14 @@ import weakref
 
 import pandas as pd
 
+from opx_chain._market_sessions import completed_market_session, market_session_close
+from opx_chain.config import market_calendar_today
 from opx_chain.error_summary import compact_exception_summary
 from opx_chain.paths import get_data_dir
 from opx_chain.price_context import normalize_price_history_frame
 from opx_chain.storage.history_snapshot import HistorySnapshotWindow, MAX_SNAPSHOT_ROWS
 from opx_chain.tickers import is_valid_ticker
-from opx_chain.timestamps import parse_iso_datetime, utc_now
+from opx_chain.timestamps import parse_exact_iso_instant, parse_iso_datetime, utc_now
 from opx_chain.utils import finite_float_or_none
 
 
@@ -227,6 +229,18 @@ class PriceHistoryIntegrity:
         return self.status == PRICE_HISTORY_INTEGRITY_OK
 
 
+def _completed_bar_received(row: sqlite3.Row, cutoff: datetime) -> bool:
+    trading_day = _parse_date(row["trading_date"])
+    close = market_session_close(trading_day) if trading_day is not None else None
+    if close is None:
+        return False
+    try:
+        received = parse_exact_iso_instant(row["fetched_at"])
+    except (ValueError, OverflowError):
+        return False
+    return close <= received <= cutoff
+
+
 class PriceHistoryStore:
     """SQLite-backed local store of immutable-ish daily OHLCV bars."""
 
@@ -402,25 +416,47 @@ class PriceHistoryStore:
         lookback_days: int,
         end_date: date,
     ) -> pd.DataFrame:
-        """Load the latest stored daily bars up to an inclusive end date."""
+        """Load completed daily bars received as of the current read clock."""
+        return self.load_recent_completed_bars(
+            provider=provider, ticker=ticker, lookback_days=lookback_days,
+            end_date=end_date, received_by=utc_now(),
+        )
+
+    def load_recent_completed_bars(
+        self,
+        *,
+        provider: str,
+        ticker: str,
+        lookback_days: int,
+        end_date: date,
+        received_by: datetime,
+    ) -> pd.DataFrame:
+        """Load completed daily bars available by an explicit receipt cutoff."""
         provider_key = _normalize_provider(provider)
         ticker_key = _normalize_ticker(ticker)
         resolved_lookback = _positive_int(lookback_days, name="lookback_days")
         end = _date_arg(end_date, name="end_date")
+        cutoff = _datetime_arg(received_by, name="received_by")
+        end = min(end, market_calendar_today(cutoff))
+        rows: list[sqlite3.Row] = []
         with self._lock:
             conn = self._connection_for_use()
-            rows = conn.execute(
+            candidates = conn.execute(
                 """
-                SELECT trading_date, open, high, low, close, volume
+                SELECT trading_date, open, high, low, close, volume, fetched_at
                 FROM daily_price_bars
                 WHERE provider = ?
                   AND ticker = ?
                   AND trading_date <= ?
                 ORDER BY trading_date DESC
-                LIMIT ?
                 """,
-                (provider_key, ticker_key, end.isoformat(), resolved_lookback),
-            ).fetchall()
+                (provider_key, ticker_key, end.isoformat()),
+            )
+            for row in candidates:
+                if _completed_bar_received(row, cutoff):
+                    rows.append(row)
+                    if len(rows) == resolved_lookback:
+                        break
         if not rows:
             return pd.DataFrame(columns=["date", "open", "high", "low", "close", "volume"])
         ordered = list(reversed(rows))
@@ -464,8 +500,10 @@ class PriceHistoryStore:
         ticker: str,
         history: pd.DataFrame,
         fetched_at: datetime | None = None,
+        completed_through: date | None = None,
     ) -> int:
-        """Normalize and upsert daily bars. Returns normalized row count."""
+        """Upsert daily bars, optionally limiting writes to sessions already closed."""
+        last_session = _optional_date_arg(completed_through, name="completed_through")
         provider_key = _normalize_provider(provider)
         ticker_key = _normalize_ticker(ticker)
         normalized = normalize_price_history_frame(
@@ -480,6 +518,11 @@ class PriceHistoryStore:
         )
         rows = []
         for _, row in normalized.iterrows():
+            day = pd.Timestamp(row["date"]).date()
+            if last_session is not None:
+                close = market_session_close(day)
+                if day > last_session or close is None or close > fetched:
+                    continue
             high = finite_float_or_none(row["high"])
             low = finite_float_or_none(row["low"])
             close = finite_float_or_none(row["close"])
@@ -489,7 +532,7 @@ class PriceHistoryStore:
                 (
                     provider_key,
                     ticker_key,
-                    pd.Timestamp(row["date"]).date().isoformat(),
+                    day.isoformat(),
                     finite_float_or_none(row.get("open")),
                     high,
                     low,
@@ -691,8 +734,11 @@ def check_price_history_integrity(db_path: Path) -> PriceHistoryIntegrity:
     return PriceHistoryIntegrity(path=path, status=PRICE_HISTORY_INTEGRITY_OK)
 
 
-def _sync_recent(sync: PriceHistorySync | None, *, ttl_seconds: int, now: datetime) -> bool:
-    if sync is None:
+def _sync_recent(
+    sync: PriceHistorySync | None, *, ttl_seconds: int, now: datetime,
+    session_close: datetime | None,
+) -> bool:
+    if sync is None or session_close is None or sync.checked_at < session_close:
         return False
     if sync.status != "ok":
         return False
@@ -774,18 +820,20 @@ def reconcile_price_history(  # pylint: disable=too-many-locals
     """Ensure local daily OHLCV coverage and return bars for price-context calculation."""
     store = store or get_price_history_store(config)
     provider_name = provider.name
-    today = config.today
     lookback_days = config.price_context_lookback_days
     ttl_seconds = _non_negative_int(
         config.provider_price_context_ttl,
         name="provider_price_context_ttl",
     )
     now = utc_now()
-    history = store.load_recent_bars(
+    today = completed_market_session(now, through=config.today)
+    target_close = market_session_close(today)
+    history = store.load_recent_completed_bars(
         provider=provider_name,
         ticker=ticker,
         lookback_days=lookback_days,
         end_date=today,
+        received_by=now,
     )
     reason = _reconciliation_reason(
         history=history,
@@ -810,6 +858,7 @@ def reconcile_price_history(  # pylint: disable=too-many-locals
             sync,
             ttl_seconds=ttl_seconds,
             now=now,
+            session_close=target_close,
         )
     ):
         return PriceHistoryReconcileResult(history=history, fetched=False)
@@ -820,23 +869,30 @@ def reconcile_price_history(  # pylint: disable=too-many-locals
         latest_date=_latest_history_date(history),
         today=today,
     )
+    # Some providers count the forming daily candle toward the requested
+    # tail. Ask for one additional row when the configured session is open.
+    if today < config.today and market_session_close(config.today) is not None:
+        requested_lookback_days += 1
     try:
         raw_history = provider.load_price_history(
             ticker,
             lookback_days=requested_lookback_days,
         )
         fetched_rows = len(raw_history) if isinstance(raw_history, pd.DataFrame) else 0
+        acquired_at = utc_now()
         stored_rows = store.upsert_bars(
             provider=provider_name,
             ticker=ticker,
             history=raw_history,
-            fetched_at=utc_now(),
+            fetched_at=acquired_at,
+            completed_through=today,
         )
-        history = store.load_recent_bars(
+        history = store.load_recent_completed_bars(
             provider=provider_name,
             ticker=ticker,
             lookback_days=lookback_days,
             end_date=today,
+            received_by=acquired_at,
         )
         latest_history_date = _latest_history_date(history)
         if fetched_rows == 0 or stored_rows == 0:
