@@ -9,7 +9,7 @@ import pandas as pd
 import pytest
 
 from conftest import BoundaryTickDateTime, make_option_chain_frame, make_runtime_config
-from opx_chain.price_context import PRICE_CONTEXT_SCHEMA_VERSION
+from opx_chain.price_context import PRICE_CONTEXT_DAILY_BAR_POLICY, PRICE_CONTEXT_SCHEMA_VERSION
 from opx_chain.positions import EMPTY_POSITION_SET
 from opx_chain.storage.memory import MemoryBackend
 
@@ -136,6 +136,7 @@ def test_price_context_only_writes_json_without_option_export(tmp_path: Path, ca
     payload = json.loads(latest_path.read_text(encoding="utf-8"))
     assert payload["artifact_type"] == "price_context"
     assert payload["schema_version"] == PRICE_CONTEXT_SCHEMA_VERSION
+    assert payload["daily_bar_policy"] == PRICE_CONTEXT_DAILY_BAR_POLICY
     assert payload["provider"] == "yfinance"
     assert payload["tickers"] == ["AAA", "BBB"]
     assert [record["ticker"] for record in payload["records"]] == ["AAA", "BBB"]
@@ -196,6 +197,7 @@ def test_enabled_price_context_option_run_writes_independent_json(
     latest_path = storage_dir / "runs" / "price_context_latest.json"
     payload = json.loads(latest_path.read_text(encoding="utf-8"))
     assert payload["schema_version"] == PRICE_CONTEXT_SCHEMA_VERSION
+    assert payload["daily_bar_policy"] == PRICE_CONTEXT_DAILY_BAR_POLICY
     assert payload["tickers"] == ["AAA"]
     assert payload["records"][0]["ticker"] == "AAA"
 
@@ -239,6 +241,9 @@ def test_price_context_artifact_reuses_timestamp_for_filename_and_payload(
     assert output_path.name == "price_context_20260509_055959.json"
     assert payload["fetched_at"] == "2026-05-09T05:59:59Z"
     assert latest_payload["fetched_at"] == "2026-05-09T05:59:59Z"
+    assert payload["daily_bar_policy"] == latest_payload["daily_bar_policy"] == (
+        "nyse_completed_session_receipts_v1"
+    )
 
 
 def test_standalone_context_does_not_republish_a_preclose_stored_bar(tmp_path, monkeypatch):

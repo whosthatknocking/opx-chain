@@ -41,7 +41,11 @@ from opx_chain.iv_history_backfill import run_iv_history_backfill
 from opx_chain.json_utils import dumps_strict_json
 from opx_chain.locks import acquire_nonblocking_file_lock, release_file_lock
 from opx_chain.paths import get_runs_dir
-from opx_chain.price_context import PRICE_CONTEXT_RECORD_FIELDS, PRICE_CONTEXT_SCHEMA_VERSION
+from opx_chain.price_context import (
+    PRICE_CONTEXT_DAILY_BAR_POLICY,
+    PRICE_CONTEXT_RECORD_FIELDS,
+    PRICE_CONTEXT_SCHEMA_VERSION,
+)
 from opx_chain.price_history import get_price_history_store
 from opx_chain.positions import (
     DEFAULT_POSITIONS_PATH,
@@ -386,6 +390,7 @@ def _run_price_context_fetch(config, effective_tickers, logger) -> Path:
     payload = {
         "artifact_type": "price_context",
         "schema_version": PRICE_CONTEXT_SCHEMA_VERSION,
+        "daily_bar_policy": PRICE_CONTEXT_DAILY_BAR_POLICY,
         "provider": config.data_provider,
         "fetched_at": format_utc_z_seconds(fetched_at),
         "tickers": list(effective_tickers),

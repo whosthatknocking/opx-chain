@@ -57,6 +57,7 @@ PUBLIC_NAMES: dict[str, set[str]] = {
         "get_data_dir",
         "get_runs_dir",
     },
+    "opx_chain.price_context": {"PRICE_CONTEXT_DAILY_BAR_POLICY"},
     "opx_chain.price_history": {
         "PRICE_HISTORY_INTEGRITY_ERROR",
         "PRICE_HISTORY_INTEGRITY_MISSING",
