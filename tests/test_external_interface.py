@@ -63,6 +63,7 @@ PUBLIC_NAMES: dict[str, set[str]] = {
         "PRICE_HISTORY_INTEGRITY_MISSING",
         "PRICE_HISTORY_INTEGRITY_OK",
         "PriceHistoryIntegrity",
+        "PriceHistoryStore",
         "check_price_history_integrity",
         "get_price_history_db_path",
         "get_price_history_store",
