@@ -468,6 +468,7 @@ from opx_chain.price_history import (
     PRICE_HISTORY_INTEGRITY_MISSING,
     PRICE_HISTORY_INTEGRITY_OK,
     PriceHistoryIntegrity,
+    PriceHistoryStore,
     check_price_history_integrity,
     get_price_history_db_path,
     get_price_history_store,
@@ -531,8 +532,10 @@ operator-facing advisory policy.
 
 `get_price_history_store` is the stable durable daily-OHLCV history-store
 factory for downstream consumers that need to pass provider-scoped price
-history into public volatility feature builders. Consumers should still prefer
-feature-builder inputs over direct table queries.
+history into public volatility feature builders. Its returned
+`PriceHistoryStore` is public for identifying older store versions and consuming
+the documented completed-bar reads. Consumers should use the factory and
+documented reads throughout.
 
 `get_price_history_db_path` exposes the configured durable price-history path.
 `check_price_history_integrity` is the producer-owned, read-only backup and
