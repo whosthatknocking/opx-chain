@@ -20,3 +20,11 @@ The supplied regression tests cover the exact standalone artifact path with
 a current timestamp and a legacy interim bar, regular and early closes, a
 holiday boundary, refresh, reacquisition across the close, an explicit
 historical receipt cutoff, and raw inspection of the stored provisional bar.
+
+The producer marks newly assembled artifacts with
+`daily_bar_policy=nyse_completed_session_receipts_v1`. A historical receipt
+issued by the older producer can carry a post-close assembly timestamp even
+when the bar was collected before close. An explicit marker lets production
+reuse distinguish verified artifacts while keeping legacy copies readable.
+The CLI and programmatic artifact paths use the same marker. The timestamp
+and schema number retain their previous meanings.

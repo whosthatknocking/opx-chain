@@ -426,6 +426,7 @@ from opx_chain.positions import (
     positions_fingerprint,
 )
 from opx_chain.price_context import (
+    PRICE_CONTEXT_DAILY_BAR_POLICY,
     PRICE_CONTEXT_RECORD_FIELDS,
     PRICE_CONTEXT_SCHEMA_VERSION,
     PriceContextStatus,
@@ -1073,6 +1074,7 @@ option-chain CSV schema.
 ```python
 # opx_chain.price_context
 PRICE_CONTEXT_SCHEMA_VERSION = 2
+PRICE_CONTEXT_DAILY_BAR_POLICY = "nyse_completed_session_receipts_v1"
 PriceContextStatus.FRESH.value == "FRESH"
 ```
 
@@ -1091,12 +1093,18 @@ before a close cannot make that day's bar eligible by finishing later.
 A pre-close sync does not delay the completed-session refresh after close.
 When the provider omits that closing bar, the artifact retains the prior valid
 bar and its own as-of date. The top-level `fetched_at` records artifact
-assembly.
+assembly. A new artifact stamps `daily_bar_policy` with
+`PRICE_CONTEXT_DAILY_BAR_POLICY` to identify the producer's per-bar session
+and receipt checks. This marker describes input validation even when some
+tickers yield missing, stale or error results. It adds an optional key to
+schema 2 so existing consumers and saved copies retain their read format.
+Older artifacts can omit the marker and carry unverified input provenance.
 
 ```json
 {
   "artifact_type": "price_context",
   "schema_version": 2,
+  "daily_bar_policy": "nyse_completed_session_receipts_v1",
   "provider": "marketdata",
   "fetched_at": "2026-05-06T20:00:00Z",
   "tickers": ["TSLA"],
